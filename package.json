@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@langchain/core": "^1.5.1",
+    "@langchain/google-genai": "^2.3.8",
     "@langchain/langgraph": "^1.7.6",
     "@langchain/langgraph-checkpoint-postgres": "^1.2.0",
     "@langchain/openai": "^1.8.6",
