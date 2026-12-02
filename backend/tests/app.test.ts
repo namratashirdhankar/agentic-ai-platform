@@ -35,3 +35,15 @@ test('authenticated conversation API owns history, binds approvals and deduplica
     assert.equal(await store.claim('alice',conversation.id),true);assert.equal(await store.claim('alice',conversation.id),false);await store.release('alice',conversation.id);
   }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));await db.close();}
 });
+
+test('SSE chat returns progress and a persisted final result',async()=>{
+  const db=new PGlite(),store=new ConversationStore(db);await store.setup();const token='t'.repeat(40),checkpoint=new MemorySaver();
+  const app=createApp({tokens:{[token]:'owner'},store,documentApiUrl:'http://localhost/api/v1/',graphFactory:()=>buildAgent({model:{invoke:async()=>new AIMessage('Documented answer')},tools:[],writes:new Set(),prompt:'test',checkpointer:checkpoint})});
+  const server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));const address=server.address();if(!address||typeof address==='string')throw new Error();const base=`http://127.0.0.1:${address.port}`;
+  try{
+    const conversation=await store.create('owner','medical');
+    const response=await fetch(base+'/chat/messages',{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json',accept:'text/event-stream'},body:JSON.stringify({conversationId:conversation.id,requestId:randomUUID(),text:'Search records'})});
+    assert.equal(response.status,200);assert.match(response.headers.get('content-type')||'',/text\/event-stream/);
+    const events=await response.text();assert.match(events,/event: status/);assert.match(events,/event: result/);assert.match(events,/Documented answer/);
+  }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));await db.close();}
+});
