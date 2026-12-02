@@ -1,8 +1,10 @@
+import type { RunMetric } from './telemetry.js';
 import { randomUUID } from 'node:crypto';
 export interface Database { query(sql:string,values?:any[]):Promise<{rows:any[]}> }
 export class ConversationStore {
   constructor(private db:Database){}
   async setup() {
+    await this.db.query('CREATE TABLE IF NOT EXISTS agent_run_metrics(request_id UUID PRIMARY KEY, metric JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())');
     await this.db.query(`CREATE TABLE IF NOT EXISTS agent_conversations (
       id UUID PRIMARY KEY, owner_id TEXT NOT NULL, agent_id TEXT NOT NULL,
       busy_until TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
@@ -10,6 +12,9 @@ export class ConversationStore {
       conversation_id UUID NOT NULL REFERENCES agent_conversations(id),
       request_id UUID NOT NULL, fingerprint TEXT NOT NULL, result JSONB NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(conversation_id,request_id));`);
+  }
+  async recordMetric(metric:RunMetric){
+    await this.db.query('INSERT INTO agent_run_metrics(request_id,metric) VALUES ($1,$2) ON CONFLICT(request_id) DO NOTHING',[metric.requestId,JSON.stringify(metric)]);
   }
   async create(owner:string,agent:string){
     return (await this.db.query('INSERT INTO agent_conversations(id,owner_id,agent_id) VALUES ($1,$2,$3) RETURNING id,agent_id,created_at',[randomUUID(),owner,agent])).rows[0];

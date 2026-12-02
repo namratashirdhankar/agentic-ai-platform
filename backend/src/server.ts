@@ -1,6 +1,7 @@
 // Medical content stays out of remote traces. Add a redacting tracer before enabling tracing.
 process.env.LANGSMITH_TRACING='false';process.env.LANGCHAIN_TRACING_V2='false';
 import pg from 'pg';
+import { metadataTracer } from './platform/telemetry.js';
 import { createModel } from './platform/model.js';
 import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres';
 import { ConversationStore } from './platform/store.js';
@@ -16,7 +17,7 @@ const pool=new pg.Pool({connectionString:process.env.DATABASE_URL});
 const store=new ConversationStore(pool);await store.setup();
 const checkpointer=PostgresSaver.fromConnString(process.env.DATABASE_URL);await checkpointer.setup();
 const apiUrl=process.env.DOCUMENT_API_URL||'http://localhost:3000/api/v1/';
-const app=createApp({tokens,store,documentApiUrl:apiUrl,graphFactory:(token,agent)=>{
+const app=createApp({tokens,store,documentApiUrl:apiUrl,telemetry:metadataTracer(),graphFactory:(token,agent)=>{
   if(agent!=='medical')throw new Error('unsupported agent');
   const tools=medicalTools(new DocumentClient(apiUrl,token));
   const model=baseModel.bindTools(tools);

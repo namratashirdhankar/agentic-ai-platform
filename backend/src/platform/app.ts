@@ -1,4 +1,5 @@
 import express from 'express';
+import { safeMetric, type RunMetric } from './telemetry.js';
 import { Readable } from 'node:stream';
 import multer from 'multer';
 import { createHash } from 'node:crypto';
@@ -12,7 +13,7 @@ import { buildAgent } from './graph.js';
 type Graph=ReturnType<typeof buildAgent>;
 const id=z.string().uuid();
 export type GraphFactory=(token:string,agent:string)=>Graph;
-export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string}) {
+export function createApp({tokens,store,graphFactory,documentApiUrl,telemetry=async()=>{}}:{tokens:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,telemetry?:(metric:RunMetric)=>Promise<void>}) {
   const app=express();app.disable('x-powered-by');app.use(express.json({limit:'64kb'}));
   app.get('/health',(_req,res)=>res.json({status:'ok'}));app.use('/chat',authenticate(tokens));
   const config=(owner:string,conversation:string)=>({configurable:{thread_id:createHash('sha256').update(owner+'\0'+conversation).digest('hex')},recursionLimit:80,signal:AbortSignal.timeout(120000)});
@@ -30,7 +31,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
       }
     };
     for(const message of state.values.messages||[])if(message._getType()==='tool'){try{collect(JSON.parse(String(message.content)));}catch{}}
-    return {messages,pending,sources:[...sources],status:pending.length?'awaiting_approval':'completed'};
+    return {messages,pending,sources:[...sources],stats:{modelCalls:state.values.steps||0,toolCalls:state.values.toolCalls||0,toolErrors:state.values.toolErrors||0,inputTokens:state.values.inputTokens||0,outputTokens:state.values.outputTokens||0},status:pending.length?'awaiting_approval':'completed'};
   };
   app.post('/chat/conversations',async(req,res)=>{
     const body=z.object({agent:z.literal('medical').default('medical')}).strict().parse(req.body||{});
@@ -43,7 +44,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
     res.json(await view(graphFactory(token,row.agent_id),config(ownerId,conversation)));
   });
   const execute:express.RequestHandler=async(req,res,next)=>{
-    let claimed=false,conversation='',owner='';
+    let claimed=false,conversation='',owner='';const started=Date.now();
     try {
       const approval=req.path.startsWith('/chat/approvals/');
       const body=approval
@@ -70,7 +71,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
         input=new Command({resume:{approved:b.approved,args:b.args}});
       }else{
         if(snapshot.pending.length){res.status(409).json({error:'review the pending action first'});return;}
-        input={messages:[new HumanMessage((body as {text:string}).text)],steps:0};
+        input={messages:[new HumanMessage((body as {text:string}).text)],steps:0,toolCalls:0,toolErrors:0,inputTokens:0,outputTokens:0};
       }
       // SSE is opt-in; final state is also persisted and can be read after reconnect.
       const streaming=Boolean(req.get('accept')?.includes('text/event-stream'));
@@ -83,6 +84,8 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
         }else res.write('event: status\ndata: '+JSON.stringify({node:Object.keys(update)[0]})+'\n\n');
       }
       const result=await view(graph,cfg);await store.save(conversation,body.requestId,fingerprint,result);
+      const metric=safeMetric({requestId:body.requestId,agentId:row.agent_id,status:result.status,durationMs:Date.now()-started,...result.stats});
+      try{await store.recordMetric(metric);await telemetry(metric);}catch{console.warn('Metadata reporting unavailable');}
       if(streaming){res.write('event: result\ndata: '+JSON.stringify(result)+'\n\n');res.end();}else res.json(result);
     }catch(error){if(res.headersSent){res.write('event: error\ndata: {"error":"Execution failed; reload conversation state"}\n\n');res.end();}else next(error);}
     finally {if(claimed)await store.release(owner,conversation);}
