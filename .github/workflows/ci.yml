@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: namratashirdhankar/ai-document-intelligence-platform
-          ref: feature/backend-ci-validation
+          ref: f9b6ca93dd764d0ad76169507490c4aa44dbe5ef
           path: .integration/document-platform
       - uses: actions/setup-node@v4
         with:
