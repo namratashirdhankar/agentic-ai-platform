@@ -10,7 +10,10 @@
     "test": "node --import tsx --test backend/tests/*.test.ts",
     "start": "node dist/backend/src/server.js",
     "dev": "tsx watch backend/src/server.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "ui": "vite frontend --config frontend/vite.config.ts",
+    "build:ui": "vite build frontend --config frontend/vite.config.ts",
+    "test:ui": "playwright test"
   },
   "dependencies": {
     "@langchain/core": "^1.5.1",
@@ -20,15 +23,22 @@
     "express": "^5.3.0",
     "multer": "^2.5.0",
     "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.1",
+    "@playwright/test": "^1.65.2",
+    "@sparticuz/chromium": "^158.0.0",
     "@types/express": "^5.0.6",
     "@types/multer": "^2.3.0",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
   }
 }
