@@ -23,3 +23,15 @@ test('mobile connection screen has no horizontal overflow',async({page})=>{
   await page.setViewportSize({width:390,height:844});await page.goto('/');await expect(page.getByLabel('Your access token')).toBeVisible();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
+
+test('chat consumes streamed progress and final answers',async({page})=>{
+  await page.route('**/chat/**',async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==='/chat/conversations')return route.fulfill({json:route.request().method()==='POST'?{id:'conversation-2',created_at:new Date().toISOString()}:[]});
+    if(url.pathname==='/chat/messages')return route.fulfill({contentType:'text/event-stream',body:'event: status\ndata: {"node":"agent"}\n\nevent: token\ndata: {"text":"Documented answer"}\n\nevent: result\ndata: {"messages":[{"role":"assistant","content":"Documented answer"}],"pending":[],"status":"completed"}\n\n'});
+    throw new Error('Unexpected request');
+  });
+  await page.goto('/');await page.getByLabel('Your access token').fill('synthetic-access-token');await page.getByRole('button',{name:/Open workspace/}).click();
+  await page.getByLabel('Message',{exact:true}).fill('Search my records');await page.getByRole('button',{name:'Send message',exact:true}).click();
+  await expect(page.getByText('Documented answer',{exact:true})).toBeVisible();
+});

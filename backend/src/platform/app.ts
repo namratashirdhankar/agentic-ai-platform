@@ -75,8 +75,12 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
       // SSE is opt-in; final state is also persisted and can be read after reconnect.
       const streaming=Boolean(req.get('accept')?.includes('text/event-stream'));
       if(streaming){res.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive'});res.flushHeaders();res.write('event: status\ndata: {"status":"running"}\n\n');}
-      for await(const update of await graph.stream(input,{...cfg,streamMode:'updates'})){
-        if(streaming)res.write('event: status\ndata: '+JSON.stringify({node:Object.keys(update)[0]})+'\n\n');
+      for await(const [mode,update] of await graph.stream(input,{...cfg,streamMode:['updates','messages']})){
+        if(!streaming)continue;
+        if(mode==='messages'){
+          const [message]=update as any;
+          if(typeof message.content==='string' && message.content)res.write('event: token\ndata: '+JSON.stringify({text:message.content})+'\n\n');
+        }else res.write('event: status\ndata: '+JSON.stringify({node:Object.keys(update)[0]})+'\n\n');
       }
       const result=await view(graph,cfg);await store.save(conversation,body.requestId,fingerprint,result);
       if(streaming){res.write('event: result\ndata: '+JSON.stringify(result)+'\n\n');res.end();}else res.json(result);
