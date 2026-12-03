@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 type Message={role:string,content:string,id?:string};
 type Proposal={callId:string,tool:string,args:Record<string,any>};
-type View={messages:Message[],pending:Proposal[],status:string};
+type View={messages:Message[],pending:Proposal[],status:string,sources?:string[]};
 function App(){
   const [token,setToken]=useState(''),[connected,setConnected]=useState(false),[conversations,setConversations]=useState<any[]>([]),[active,setActive]=useState('');
   const [view,setView]=useState<View>({messages:[],pending:[],status:'ready'}),[text,setText]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[status,setStatus]=useState('Ready');
@@ -13,6 +13,11 @@ function App(){
   async function api(path:string,method='GET',body?:unknown){
     const response=await fetch('/chat'+path,{method,headers:{authorization:`Bearer ${token}`,...(body instanceof FormData?{}:{'content-type':'application/json'})},body:body===undefined?undefined:body instanceof FormData?body:JSON.stringify(body)});
     const data=await response.json();if(!response.ok)throw new Error(data.error||'Request failed');return data;
+  }
+  async function showSource(documentId:string){
+    try{const response=await fetch(`/chat/documents/${documentId}/source`,{headers:{authorization:`Bearer ${token}`}});
+      if(!response.ok)throw new Error('Source document could not be opened');const blob=await response.blob();setPreview({url:URL.createObjectURL(blob),type:blob.type,name:`Document ${documentId}`});
+    }catch(e){setError((e as Error).message);}
   }
   async function connect(){setError('');try{setConversations(await api('/conversations'));setConnected(true);}catch(e){setError((e as Error).message);}}
   async function createConversation(){const row=await api('/conversations','POST',{agent:'medical'});setConversations(old=>[row,...old]);setActive(row.id);setView({messages:[],pending:[],status:'ready'});return row.id;}
@@ -42,6 +47,7 @@ function App(){
   {view.messages.length===0&&<section className="welcome"><div className="welcomeicon">✳</div><span className="eyebrow">LESS SEARCHING. MORE CLARITY.</span><h1>Make sense of<br/>your medical records.</h1><p>Upload a prescription or ask a question about your saved documents. Every change is yours to review.</p><div className="suggestions">{['Find my recent prescriptions','Compare my last two prescriptions','Summarize my documented history'].map((q,i)=><button key={q} disabled={busy} onClick={()=>message(q)}><span>{['⌕','⇄','≡'][i]}</span>{q}<b>↗</b></button>)}</div></section>}
   {view.messages.map((m,i)=><article className={'message '+m.role} key={m.id||i}><span className="messageavatar">{m.role==='user'?'You':'✳'}</span><div><small>{m.role==='user'?'YOU':'MEDICAL RECORDS AGENT'}</small><p>{m.content}</p></div></article>)}
   {preview&&<details className="preview"><summary>Source document · {preview.name}</summary>{preview.type==='application/pdf'?<iframe title="Prescription source" src={preview.url}/>:<img alt="Uploaded prescription source" src={preview.url}/>}</details>}
+  {!!view.sources?.length&&<div className="sources">{view.sources.map(source=><button key={source} onClick={()=>showSource(source)}>↗ Open source {source.slice(0,8)}</button>)}</div>}
   {view.pending.map(p=><Approval key={p.callId} proposal={p} busy={busy} onDecide={approve}/>)}
   {error&&<div role="alert" className="error">{error}{active&&<button onClick={()=>openConversation(active)}>Reload conversation</button>}</div>}<div ref={tail}/></div>
   <footer><div aria-live="polite" className="status"><span className={'dot '+(busy?'pulse':'')}/>{status}</div><form onSubmit={e=>{e.preventDefault();if(text.trim()&&!busy)message(text);}}><label className="attach" title="Upload prescription"><input aria-label="Upload prescription" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" disabled={busy||!!view.pending.length} onChange={e=>{const file=e.target.files?.[0];if(file)upload(file);e.target.value='';}}/>＋</label><textarea aria-label="Message" placeholder="Ask about your documents…" rows={1} value={text} onChange={e=>setText(e.target.value)} disabled={busy||!!view.pending.length}/><button className="send" aria-label="Send message" disabled={busy||!text.trim()||!!view.pending.length}>↑</button></form><small className="disclaimer">Answers use your documents. This workspace does not provide treatment advice.</small></footer></section></div>;

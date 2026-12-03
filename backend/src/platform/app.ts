@@ -1,4 +1,5 @@
 import express from 'express';
+import { Readable } from 'node:stream';
 import multer from 'multer';
 import { createHash } from 'node:crypto';
 import { HumanMessage } from '@langchain/core/messages';
@@ -20,7 +21,16 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
     const pending=state.tasks.flatMap(t=>t.interrupts||[]).map(i=>({interruptId:i.id,...i.value as object}));
     const messages=(state.values.messages||[]).filter((m:any)=>['human','ai'].includes(m._getType())).filter((m:any)=>typeof m.content==='string' && m.content)
       .map((m:any)=>({id:m.id,role:m._getType()==='human'?'user':'assistant',content:m.content}));
-    return {messages,pending,status:pending.length?'awaiting_approval':'completed'};
+    const sources=new Set<string>();
+    const collect=(value:any):void=>{
+      if(!value||typeof value!=='object')return;
+      for(const [key,entry] of Object.entries(value)){
+        if(['documentId','document_id'].includes(key)&&typeof entry==='string'&&id.safeParse(entry).success)sources.add(entry);
+        else if(typeof entry==='object')collect(entry);
+      }
+    };
+    for(const message of state.values.messages||[])if(message._getType()==='tool'){try{collect(JSON.parse(String(message.content)));}catch{}}
+    return {messages,pending,sources:[...sources],status:pending.length?'awaiting_approval':'completed'};
   };
   app.post('/chat/conversations',async(req,res)=>{
     const body=z.object({agent:z.literal('medical').default('medical')}).strict().parse(req.body||{});
@@ -79,6 +89,13 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
     if(!req.file || !['application/pdf','image/png','image/jpeg','image/webp'].includes(req.file.mimetype)){res.status(400).json({error:'upload a PDF, PNG, JPEG or WebP file'});return;}
     const form=new FormData();form.append('file',new Blob([new Uint8Array(req.file.buffer)],{type:req.file.mimetype}),req.file.originalname);
     const result=await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents','POST',form);res.status(202).json(result);
+  });
+  app.get('/chat/documents/:id/source',async(req,res)=>{
+    const response=await new DocumentClient(documentApiUrl,res.locals.principal.token).source(id.parse(req.params.id));
+    res.set('Content-Type',response.headers.get('content-type')||'application/octet-stream');
+    res.set('Content-Disposition',response.headers.get('content-disposition')||'attachment');res.set('X-Content-Type-Options','nosniff');
+    if(!response.body){res.status(502).end();return;}
+    const stream=Readable.fromWeb(response.body as any);stream.on('error',()=>res.destroy());stream.pipe(res);
   });
   app.get('/chat/documents/:id',async(req,res)=>res.json(await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents/'+id.parse(req.params.id))));
   app.use((error:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{

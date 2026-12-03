@@ -8,6 +8,13 @@ export class DocumentClient {
     if (!['http:', 'https:'].includes(this.base.protocol)) throw new Error('HTTP API URL required');
     if (!token) throw new Error('Authenticated document API token required');
   }
+  async source(documentId:string):Promise<Response>{
+    if(!/^[0-9a-f-]{36}$/i.test(documentId))throw new ApiError(400,'invalid document ID');
+    const response=await this.fetchFn(new URL(`documents/${documentId}/source`,this.base),{
+      headers:{authorization:`Bearer ${this.token}`},signal:AbortSignal.timeout(45000),redirect:'error'});
+    if(!response.ok)throw new ApiError(response.status,`Source API returned ${response.status}`);
+    return response;
+  }
   async request<T = unknown>(path: string, method = 'GET', body?: unknown): Promise<T> {
     // Paths are fixed by tools. Never accept model-selected hosts or arbitrary URLs.
     if (path.startsWith('/') || path.includes('..') || /^\w+:/.test(path)) throw new Error('Invalid API path');
