@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: ${AGENT_DB_PASSWORD:-agent}
+      POSTGRES_DB: agents
+    ports: ['127.0.0.1:5433:5432']
+    volumes: [agent-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U agent -d agents]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  api:
+    build: .
+    environment:
+      PORT: 3001
+      DATABASE_URL: postgresql://agent:${AGENT_DB_PASSWORD:-agent}@postgres:5432/agents
+      DOCUMENT_API_URL: ${DOCUMENT_API_URL:-http://host.docker.internal:3000/api/v1/}
+      API_TOKENS: ${API_TOKENS:-}
+      AI_PROVIDER: ${AI_PROVIDER:-auto}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      LANGSMITH_METADATA_TRACING: ${LANGSMITH_METADATA_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-agentic-platform-metadata}
+    extra_hosts: [host.docker.internal:host-gateway]
+    ports: ['127.0.0.1:3001:3001']
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://localhost:3001/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports: ['127.0.0.1:8081:80']
+    depends_on:
+      api: {condition: service_healthy}
+volumes:
+  agent-data:
