@@ -18,6 +18,8 @@ services:
       PORT: 3001
       DATABASE_URL: postgresql://agent:${AGENT_DB_PASSWORD:-agent}@postgres:5432/agents
       DOCUMENT_API_URL: ${DOCUMENT_API_URL:-http://host.docker.internal:3000/api/v1/}
+      EXPENSEPILOT_API_URL: ${EXPENSEPILOT_API_URL:-}
+      AGENT_SHARED_SECRET: ${AGENT_SHARED_SECRET:-}
       API_TOKENS: ${API_TOKENS:-}
       AI_PROVIDER: ${AI_PROVIDER:-auto}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}

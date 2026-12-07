@@ -13,9 +13,9 @@ import { buildAgent } from './graph.js';
 type Graph=ReturnType<typeof buildAgent>;
 const id=z.string().uuid();
 export type GraphFactory=(token:string,agent:string)=>Graph;
-export function createApp({tokens,store,graphFactory,documentApiUrl,telemetry=async()=>{}}:{tokens:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,telemetry?:(metric:RunMetric)=>Promise<void>}) {
+export function createApp({tokens,store,graphFactory,documentApiUrl,telemetry=async()=>{},agentId='medical',authenticateRequest,unavailableReason}:{tokens:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,telemetry?:(metric:RunMetric)=>Promise<void>,agentId?:'medical'|'expensepilot',authenticateRequest?:express.RequestHandler,unavailableReason?:string}) {
   const app=express();app.disable('x-powered-by');app.use(express.json({limit:'64kb'}));
-  app.get('/health',(_req,res)=>res.json({status:'ok'}));app.use('/chat',authenticate(tokens));
+  app.get('/health',(_req,res)=>res.json({status:'ok',assistant:unavailableReason?'unavailable':'ready'}));app.use('/chat',authenticateRequest ?? authenticate(tokens));
   const config=(owner:string,conversation:string)=>({configurable:{thread_id:createHash('sha256').update(owner+'\0'+conversation).digest('hex')},recursionLimit:80,signal:AbortSignal.timeout(120000)});
   const view=async(graph:Graph,cfg:ReturnType<typeof config>)=>{
     const state=await graph.getState(cfg);
@@ -34,25 +34,27 @@ export function createApp({tokens,store,graphFactory,documentApiUrl,telemetry=as
     return {messages,pending,sources:[...sources],stats:{modelCalls:state.values.steps||0,toolCalls:state.values.toolCalls||0,toolErrors:state.values.toolErrors||0,inputTokens:state.values.inputTokens||0,outputTokens:state.values.outputTokens||0},status:pending.length?'awaiting_approval':'completed'};
   };
   app.post('/chat/conversations',async(req,res)=>{
-    const body=z.object({agent:z.literal('medical').default('medical')}).strict().parse(req.body||{});
+    const body=z.object({agent:z.literal(agentId).default(agentId)}).strict().parse(req.body||{});
     res.status(201).json(await store.create(res.locals.principal.ownerId,body.agent));
   });
-  app.get('/chat/conversations',async(_req,res)=>res.json(await store.list(res.locals.principal.ownerId)));
+  app.get('/chat/conversations',async(_req,res)=>res.json((await store.list(res.locals.principal.ownerId)).filter(row=>row.agent_id===agentId)));
   app.get('/chat/conversations/:id/messages',async(req,res)=>{
     const conversation=id.parse(req.params.id),{ownerId,token}=res.locals.principal;
-    const row=await store.get(ownerId,conversation);if(!row){res.status(404).json({error:'conversation not found'});return;}
+    const row=await store.get(ownerId,conversation);if(!row || row.agent_id!==agentId){res.status(404).json({error:'conversation not found'});return;}
     res.json(await view(graphFactory(token,row.agent_id),config(ownerId,conversation)));
   });
   const execute:express.RequestHandler=async(req,res,next)=>{
     let claimed=false,conversation='',owner='';const started=Date.now();
     try {
+      // Without a configured model the service stays up and answers clearly instead of failing mid-run.
+      if(unavailableReason){res.status(503).json({error:unavailableReason,code:'assistant_unavailable'});return;}
       const approval=req.path.startsWith('/chat/approvals/');
       const body=approval
-        ? z.object({requestId:id,callId:z.string().min(1),approved:z.boolean(),args:z.record(z.string(),z.unknown()).optional()}).strict().parse(req.body)
+        ? z.object({requestId:id,callId:z.string().min(1),interruptId:z.string().min(1).max(200).optional(),approved:z.boolean(),args:z.record(z.string(),z.unknown()).optional()}).strict().refine(body=>agentId!=='expensepilot' || body.interruptId!==undefined,{message:'interruptId required'}).parse(req.body)
         : z.object({requestId:id,conversationId:id,text:z.string().trim().min(1).max(4000)}).strict().parse(req.body);
       conversation=approval?id.parse(req.params.id):(body as {conversationId:string}).conversationId;
       const principal=res.locals.principal;owner=principal.ownerId;
-      const row=await store.get(owner,conversation);if(!row){res.status(404).json({error:'conversation not found'});return;}
+      const row=await store.get(owner,conversation);if(!row || row.agent_id!==agentId){res.status(404).json({error:'conversation not found'});return;}
       const fingerprint=createHash('sha256').update(JSON.stringify({approval,body})).digest('hex');
       const cached=await store.cached(conversation,body.requestId);
       if(cached){if(cached.fingerprint!==fingerprint){res.status(409).json({error:'request ID was already used'});return;}res.json(cached.result);return;}
@@ -64,10 +66,10 @@ export function createApp({tokens,store,graphFactory,documentApiUrl,telemetry=as
       const snapshot=await view(graph,cfg);
       let input:any;
       if(approval){
-        const b=body as {approved:boolean,args?:Record<string,unknown>,callId:string};
-        const pending=snapshot.pending[0] as {callId?:string,args?:Record<string,unknown>}|undefined;
-        if(!pending || pending.callId!==b.callId){res.status(409).json({error:'approval is no longer pending'});return;}
-        if(b.args && ['id','documentId','version'].some(key=>JSON.stringify(b.args?.[key])!==JSON.stringify(pending.args?.[key]))){res.status(400).json({error:'approval cannot change the target record or version'});return;}
+        const b=body as {approved:boolean,args?:Record<string,unknown>,callId:string,interruptId?:string};
+        const pending=snapshot.pending[0] as {callId?:string,interruptId?:string,args?:Record<string,unknown>}|undefined;
+        if(!pending || pending.callId!==b.callId || (b.interruptId!==undefined && pending.interruptId!==b.interruptId)){res.status(409).json({error:'approval is no longer pending'});return;}
+        if(b.args && ['id','documentId','version','operationId'].some(key=>JSON.stringify(b.args?.[key])!==JSON.stringify(pending.args?.[key]))){res.status(400).json({error:'approval cannot change the target record or version'});return;}
         input=new Command({resume:{approved:b.approved,args:b.args}});
       }else{
         if(snapshot.pending.length){res.status(409).json({error:'review the pending action first'});return;}
@@ -91,6 +93,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl,telemetry=as
     finally {if(claimed)await store.release(owner,conversation);}
   };
   app.post('/chat/messages',execute);app.post('/chat/approvals/:id',execute);
+  if(agentId==='medical'){
   const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024}});
   app.post('/chat/documents',upload.single('file'),async(req,res)=>{
     if(!req.file || !['application/pdf','image/png','image/jpeg','image/webp'].includes(req.file.mimetype)){res.status(400).json({error:'upload a PDF, PNG, JPEG or WebP file'});return;}
@@ -105,6 +108,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl,telemetry=as
     const stream=Readable.fromWeb(response.body as any);stream.on('error',()=>res.destroy());stream.pipe(res);
   });
   app.get('/chat/documents/:id',async(req,res)=>res.json(await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents/'+id.parse(req.params.id))));
+  }
   app.use((error:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{
     const status=error instanceof z.ZodError?400:error instanceof ApiError?error.status:500;
     res.status(status).json({error:status===400?'invalid input':status===500?'internal error':(error as Error).message});
