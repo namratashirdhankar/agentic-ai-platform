@@ -37,3 +37,29 @@ test('multi-tool loop handles failures, unknown tools and execution budget',asyn
   assert.equal(executions,2);assert.match(String(result.messages.at(-1)?.content),/limit/);
   assert.ok(!JSON.stringify(result.messages).includes('private backend detail'));
 });
+
+
+test('a committed write with a lost response has an unknown outcome', async () => {
+  const { DocumentClient } = await import('../src/platform/client.js');
+  for (const invalidResponse of [false, true]) {
+    let saved = 0, turns = 0;
+    const client = new DocumentClient('http://service/api/', 'token', (async () => {
+      saved++;
+      if (invalidResponse) return new Response('truncated', { status: 200 });
+      throw new Error('connection lost');
+    }) as typeof fetch);
+    const save = tool(async () => JSON.stringify(await client.request('records', 'POST', {})), {
+      name: 'save', description: 'save', schema: z.object({}).strict(),
+    });
+    const model = { invoke: async () => ++turns === 1
+      ? new AIMessage({ content: '', tool_calls: [{ id: 'write', name: 'save', args: {} }] })
+      : new AIMessage('Check the saved records.') };
+    const graph = buildAgent({ model, tools: [save], writes: new Set(['save']), prompt: 'test' });
+    const cfg = config('uncertain-' + invalidResponse);
+    await graph.invoke({ messages: [new HumanMessage('save')] }, cfg);
+    const result = await graph.invoke(new Command({ resume: { approved: true } }), cfg);
+    assert.equal(saved, 1);
+    const response = result.messages.find(message => message._getType() === 'tool')!;
+    assert.equal(JSON.parse(String(response.content)).error, 'outcome_unknown');
+  }
+});

@@ -2,6 +2,7 @@ import { Annotation, StateGraph, START, END, interrupt, MemorySaver, messagesSta
 import { AIMessage, BaseMessage, SystemMessage, ToolMessage } from '@langchain/core/messages';
 import type { StructuredToolInterface } from '@langchain/core/tools';
 import type { RunnableConfig } from '@langchain/core/runnables';
+import { ApiError } from './client.js';
 type Call = {name:string,id:string,args:Record<string,unknown>};
 export const State = Annotation.Root({
   messages:Annotation<BaseMessage[]>({reducer:messagesStateReducer,default:()=>[]}),
@@ -37,7 +38,11 @@ export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySav
       else if(!tool) content=JSON.stringify({error:'unsupported_tool'});
       else {
         try { content=String(await tool.invoke(s.approval?.args ?? call.args)); }
-        catch { content=JSON.stringify({error:'tool_failed',message:'The operation did not complete. Do not claim success or invent results.'}); }
+        catch (error) {
+          content = writes.has(call.name) && error instanceof ApiError && error.status >= 500
+            ? JSON.stringify({error:'outcome_unknown',message:'The change may have been saved. Read the current records before proposing it again; do not claim success or failure.'})
+            : JSON.stringify({error:'tool_failed',message:'The operation did not complete. Do not claim success or invent results.'});
+        }
       }
       return {messages:[new ToolMessage({content,tool_call_id:call.id,name:call.name})],cursor:s.cursor+1,approval:null};
     })
