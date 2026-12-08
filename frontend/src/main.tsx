@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 type Message={role:string,content:string,id?:string};
-type Proposal={callId:string,tool:string,args:Record<string,any>};
+type Proposal={callId:string,interruptId:string,tool:string,args:Record<string,any>};
 type View={messages:Message[],pending:Proposal[],status:string};
 function App(){
   const [token,setToken]=useState(''),[connected,setConnected]=useState(false),[conversations,setConversations]=useState<any[]>([]),[active,setActive]=useState('');
@@ -24,7 +24,7 @@ function App(){
   }
   async function approve(proposal:Proposal,approved:boolean,args:Record<string,any>){
     setBusy(true);setError('');setStatus(approved?'Saving your reviewed record…':'Rejecting change…');
-    try{const result=await api(`/approvals/${active}`,'POST',{requestId:crypto.randomUUID(),callId:proposal.callId,approved,...(approved?{args}:{} )});setView(result);setStatus(result.pending.length?'Your review is needed':'Ready');}
+    try{const result=await api(`/approvals/${active}`,'POST',{requestId:crypto.randomUUID(),callId:proposal.callId,interruptId:proposal.interruptId,approved,...(approved?{args}:{} )});setView(result);setStatus(result.pending.length?'Your review is needed':'Ready');}
     catch(e){setError((e as Error).message);}finally{setBusy(false);}
   }
   async function upload(file:File){

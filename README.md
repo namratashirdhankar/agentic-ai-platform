@@ -1,5 +1,10 @@
 # Agentic AI Platform
 
-Reusable TypeScript agent runtime. Domain agents own their tools and workflows and consume business APIs from independently deployed services. The first domain is medical document records.
+Reusable TypeScript agent runtime. Domain agents own their tools and workflows and consume business APIs from independently deployed services.
 
-Implementation proceeds on one feature branch per capability. See feature branches and pull requests for current work.
+- **Medical records**: prescription search, document extraction and the chat UI.
+- **ExpensePilot finance**: create, find, edit, delete and categorize transactions and summarize spending. Ownership comes only from the signed delegation token.
+
+All writes go through the same durable human-approval step with checkpoints and idempotent operation IDs. Models run through LLM Gateway.
+
+Setup, configuration, the cross-service test and verification steps are in [docs/SETUP.md](docs/SETUP.md).

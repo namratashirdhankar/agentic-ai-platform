@@ -13,3 +13,19 @@ test('medical tool schemas reject injected identity and forward only defined API
   const create=tools.find(t=>t.name==='create_prescription')!;
   await assert.rejects(create.invoke({documentId:'invalid',medicines:[{name:'Example'}]}));
 });
+
+test('every medical tool is defined with its approval class and a fixed API operation',async()=>{
+  const { writeTools } = await import('../src/agents/medical/tools.js');
+  const calls:{url:string,method?:string}[]=[];
+  const fake=(async(url:unknown,init?:RequestInit)=>{calls.push({url:String(url),method:init?.method});return Response.json({ok:true});}) as typeof fetch;
+  const tools=medicalTools(new DocumentClient('http://service/api/v1/','secret',fake));
+  const id='11111111-1111-4111-8111-111111111111';
+  assert.deepEqual(tools.map(t=>t.name).sort(),['compare_prescriptions','create_prescription','delete_prescription','extract_document','get_medical_history','get_prescription','search_prescriptions','update_prescription']);
+  assert.deepEqual([...writeTools].sort(),['create_prescription','delete_prescription','update_prescription']);
+  const run=(name:string,input:Record<string,unknown>)=>tools.find(t=>t.name===name)!.invoke(input);
+  await run('get_prescription',{id});await run('get_medical_history',{limit:5});await run('extract_document',{documentId:id});await run('compare_prescriptions',{ids:[id,id]});
+  assert.deepEqual(calls.map(c=>[new URL(c.url).pathname,c.method]),[
+    ['/api/v1/prescriptions/'+id,'GET'],['/api/v1/medical-history','GET'],['/api/v1/documents/'+id+'/extract','POST'],['/api/v1/prescriptions/compare','POST']]);
+  await assert.rejects(run('compare_prescriptions',{ids:[id]}));
+  await assert.rejects(run('get_prescription',{id:'../other'}));
+});
