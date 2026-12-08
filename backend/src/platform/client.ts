@@ -25,7 +25,8 @@ export class DocumentClient {
       if (method === 'GET' && [429,502,503,504].includes(response.status) && attempt < 2) { await response.body?.cancel(); continue; }
       if (!response.ok) throw new ApiError(response.status, `Document API returned ${response.status}`);
       if (response.status === 204) return undefined as T;
-      return await response.json() as T;
+      try { return await response.json() as T; }
+      catch { throw new ApiError(502, 'Service response could not be read'); }
     }
   }
 }
