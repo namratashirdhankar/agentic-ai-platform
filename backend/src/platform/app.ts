@@ -82,6 +82,9 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
   });
   app.get('/chat/documents/:id',async(req,res)=>res.json(await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents/'+id.parse(req.params.id))));
   app.use((error:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{
+    if (error instanceof multer.MulterError) {
+      res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({error:error.code === 'LIMIT_FILE_SIZE' ? 'File must be 10 MB or smaller' : 'Invalid upload'});return;
+    }
     const status=error instanceof z.ZodError?400:error instanceof ApiError?error.status:500;
     res.status(status).json({error:status===400?'invalid input':status===500?'internal error':(error as Error).message});
   });

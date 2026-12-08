@@ -16,5 +16,7 @@ test('upload proxy requires auth and forwards the user credential to the documen
     const result=await fetch(base+'/chat/documents',{method:'POST',headers:{authorization:`Bearer ${token}`},body:form});assert.equal(result.status,202);assert.equal(calls,1);
     const invalid=new FormData();invalid.append('file',new Blob(['script'],{type:'text/html'}),'bad.html');
     assert.equal((await fetch(base+'/chat/documents',{method:'POST',headers:{authorization:`Bearer ${token}`},body:invalid})).status,400);assert.equal(calls,1);
+    const oversized=new FormData();oversized.append('file',new Blob([new Uint8Array(10*1024*1024+1)],{type:'image/png'}),'large.png');
+    assert.equal((await fetch(base+'/chat/documents',{method:'POST',headers:{authorization:`Bearer ${token}`},body:oversized})).status,413);assert.equal(calls,1);
   }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));await new Promise<void>(resolve=>source.close(()=>resolve()));}
 });
