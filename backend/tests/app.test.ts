@@ -25,8 +25,10 @@ test('authenticated conversation API owns history, binds approvals and deduplica
     const paused=await (await request('/chat/messages','POST',message)).json();assert.equal(paused.status,'awaiting_approval');assert.equal(writes,0);assert.equal(paused.pending[0].callId,'proposal-1');
     assert.deepEqual(await (await request('/chat/messages','POST',message)).json(),paused);assert.equal(invocations,1);
     assert.equal((await request('/chat/messages','POST',{...message,text:'changed'})).status,409);
-    const approval={requestId:randomUUID(),callId:'proposal-1',approved:true,args:{documentId:'doc-1',value:'reviewed'}};
+    const approval={requestId:randomUUID(),callId:'proposal-1',interruptId:paused.pending[0].interruptId,approved:true,args:{documentId:'doc-1',value:'reviewed'}};
     assert.equal((await request(`/chat/approvals/${conversation.id}`,'POST',approval,bob)).status,404);
+    assert.equal((await request(`/chat/approvals/${conversation.id}`,'POST',{...approval,interruptId:'stale-interrupt'})).status,409);
+    assert.equal(writes,0);
     assert.equal((await request(`/chat/approvals/${conversation.id}`,'POST',{...approval,args:{...approval.args,documentId:'different'}})).status,400);
     const saved=await (await request(`/chat/approvals/${conversation.id}`,'POST',approval)).json();assert.equal(saved.status,'completed');assert.equal(writes,1);
     assert.deepEqual(await (await request(`/chat/approvals/${conversation.id}`,'POST',approval)).json(),saved);assert.equal(writes,1);

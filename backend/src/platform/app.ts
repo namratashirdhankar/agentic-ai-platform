@@ -36,7 +36,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
     try {
       const approval=req.path.startsWith('/chat/approvals/');
       const body=approval
-        ? z.object({requestId:id,callId:z.string().min(1),approved:z.boolean(),args:z.record(z.string(),z.unknown()).optional()}).strict().parse(req.body)
+        ? z.object({requestId:id,callId:z.string().min(1),interruptId:z.string().min(1),approved:z.boolean(),args:z.record(z.string(),z.unknown()).optional()}).strict().parse(req.body)
         : z.object({requestId:id,conversationId:id,text:z.string().trim().min(1).max(4000)}).strict().parse(req.body);
       conversation=approval?id.parse(req.params.id):(body as {conversationId:string}).conversationId;
       const principal=res.locals.principal;owner=principal.ownerId;
@@ -52,9 +52,9 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
       const snapshot=await view(graph,cfg);
       let input:any;
       if(approval){
-        const b=body as {approved:boolean,args?:Record<string,unknown>,callId:string};
-        const pending=snapshot.pending[0] as {callId?:string,args?:Record<string,unknown>}|undefined;
-        if(!pending || pending.callId!==b.callId){res.status(409).json({error:'approval is no longer pending'});return;}
+        const b=body as {approved:boolean,args?:Record<string,unknown>,callId:string,interruptId:string};
+        const pending=snapshot.pending[0] as {callId?:string,interruptId?:string,args?:Record<string,unknown>}|undefined;
+        if(!pending || pending.callId!==b.callId || pending.interruptId!==b.interruptId){res.status(409).json({error:'approval is no longer pending'});return;}
         if(b.args && ['id','documentId','version'].some(key=>JSON.stringify(b.args?.[key])!==JSON.stringify(pending.args?.[key]))){res.status(400).json({error:'approval cannot change the target record or version'});return;}
         input=new Command({resume:{approved:b.approved,args:b.args}});
       }else{

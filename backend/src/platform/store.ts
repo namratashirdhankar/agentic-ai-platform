@@ -1,23 +1,55 @@
 import { randomUUID } from 'node:crypto';
-export interface Database { query(sql:string,values?:any[]):Promise<{rows:any[]}> }
+import { and, desc, eq, isNull, or, sql } from 'drizzle-orm';
+import { drizzle as postgres } from 'drizzle-orm/node-postgres';
+import { drizzle as embedded } from 'drizzle-orm/pglite';
+import { migrate as migratePostgres } from 'drizzle-orm/node-postgres/migrator';
+import { migrate as migrateEmbedded } from 'drizzle-orm/pglite/migrator';
+import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
+import { PGlite } from '@electric-sql/pglite';
+import type { Pool } from 'pg';
+import { resolve } from 'node:path';
+import { agentConversations, agentRequests } from './schema.js';
+
 export class ConversationStore {
-  constructor(private db:Database){}
-  async setup() {
-    await this.db.query(`CREATE TABLE IF NOT EXISTS agent_conversations (
-      id UUID PRIMARY KEY, owner_id TEXT NOT NULL, agent_id TEXT NOT NULL,
-      busy_until TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
-    await this.db.query(`CREATE TABLE IF NOT EXISTS agent_requests (
-      conversation_id UUID NOT NULL REFERENCES agent_conversations(id),
-      request_id UUID NOT NULL, fingerprint TEXT NOT NULL, result JSONB NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(conversation_id,request_id));`);
+  private readonly db: PgDatabase<PgQueryResultHKT>;
+  private readonly migrate: () => Promise<void>;
+
+  constructor(client: Pool | PGlite, migrationsFolder = resolve('drizzle')) {
+    if (client instanceof PGlite) {
+      const db = embedded(client);
+      this.db = db;
+      this.migrate = () => migrateEmbedded(db, { migrationsFolder });
+    } else {
+      const db = postgres(client);
+      this.db = db;
+      this.migrate = () => migratePostgres(db, { migrationsFolder });
+    }
   }
-  async create(owner:string,agent:string){
-    return (await this.db.query('INSERT INTO agent_conversations(id,owner_id,agent_id) VALUES ($1,$2,$3) RETURNING id,agent_id,created_at',[randomUUID(),owner,agent])).rows[0];
+
+  async setup() { await this.migrate(); }
+  async create(owner: string, agent: string) {
+    const [row] = await this.db.insert(agentConversations).values({ id: randomUUID(), ownerId: owner, agentId: agent }).returning({ id: agentConversations.id, agent_id: agentConversations.agentId, created_at: agentConversations.createdAt });
+    return row;
   }
-  async list(owner:string){return (await this.db.query('SELECT id,agent_id,created_at FROM agent_conversations WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100',[owner])).rows;}
-  async get(owner:string,id:string){return (await this.db.query('SELECT id,agent_id FROM agent_conversations WHERE id=$1 AND owner_id=$2',[id,owner])).rows[0];}
-  async claim(owner:string,id:string){return (await this.db.query("UPDATE agent_conversations SET busy_until=now()+interval '15 minutes' WHERE id=$1 AND owner_id=$2 AND (busy_until IS NULL OR busy_until<now()) RETURNING id",[id,owner])).rows.length>0;}
-  async release(owner:string,id:string){await this.db.query('UPDATE agent_conversations SET busy_until=NULL WHERE id=$1 AND owner_id=$2',[id,owner]);}
-  async cached(id:string,requestId:string){return (await this.db.query('SELECT fingerprint,result FROM agent_requests WHERE conversation_id=$1 AND request_id=$2',[id,requestId])).rows[0];}
-  async save(id:string,requestId:string,fingerprint:string,result:unknown){await this.db.query('INSERT INTO agent_requests(conversation_id,request_id,fingerprint,result) VALUES ($1,$2,$3,$4)',[id,requestId,fingerprint,JSON.stringify(result)]);}
+  async list(owner: string) {
+    return this.db.select({ id: agentConversations.id, agent_id: agentConversations.agentId, created_at: agentConversations.createdAt }).from(agentConversations).where(eq(agentConversations.ownerId, owner)).orderBy(desc(agentConversations.createdAt)).limit(100);
+  }
+  async get(owner: string, id: string) {
+    const [row] = await this.db.select({ id: agentConversations.id, agent_id: agentConversations.agentId }).from(agentConversations).where(and(eq(agentConversations.id, id), eq(agentConversations.ownerId, owner))).limit(1);
+    return row;
+  }
+  async claim(owner: string, id: string) {
+    const rows = await this.db.update(agentConversations).set({ busyUntil: sql`now() + interval '15 minutes'` }).where(and(eq(agentConversations.id, id), eq(agentConversations.ownerId, owner), or(isNull(agentConversations.busyUntil), sql`${agentConversations.busyUntil} < now()`))).returning({ id: agentConversations.id });
+    return rows.length > 0;
+  }
+  async release(owner: string, id: string) {
+    await this.db.update(agentConversations).set({ busyUntil: null }).where(and(eq(agentConversations.id, id), eq(agentConversations.ownerId, owner)));
+  }
+  async cached(id: string, requestId: string) {
+    const [row] = await this.db.select({ fingerprint: agentRequests.fingerprint, result: agentRequests.result }).from(agentRequests).where(and(eq(agentRequests.conversationId, id), eq(agentRequests.requestId, requestId))).limit(1);
+    return row;
+  }
+  async save(id: string, requestId: string, fingerprint: string, result: unknown) {
+    await this.db.insert(agentRequests).values({ conversationId: id, requestId, fingerprint, result });
+  }
 }
