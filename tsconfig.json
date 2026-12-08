@@ -10,9 +10,17 @@
     "skipLibCheck": true,
     "types": [
       "node"
+    ],
+    "jsx": "react-jsx",
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
     ]
   },
   "include": [
-    "backend/**/*.ts"
+    "backend/**/*.ts",
+    "frontend/**/*.tsx",
+    "frontend/**/*.d.ts"
   ]
 }

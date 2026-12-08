@@ -11,9 +11,12 @@ import { buildAgent } from './graph.js';
 type Graph=ReturnType<typeof buildAgent>;
 const id=z.string().uuid();
 export type GraphFactory=(token:string,agent:string)=>Graph;
-export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string}) {
+// One app per agent domain. Each domain has its own authentication, conversations and routes.
+export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='medical',authenticateRequest}:{
+  tokens?:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,agentId?:string,authenticateRequest?:express.RequestHandler
+}) {
   const app=express();app.disable('x-powered-by');app.use(express.json({limit:'64kb'}));
-  app.get('/health',(_req,res)=>res.json({status:'ok'}));app.use('/chat',authenticate(tokens));
+  app.get('/health',(_req,res)=>res.json({status:'ok'}));app.use('/chat',authenticateRequest ?? authenticate(tokens));
   const config=(owner:string,conversation:string)=>({configurable:{thread_id:createHash('sha256').update(owner+'\0'+conversation).digest('hex')},recursionLimit:80,signal:AbortSignal.timeout(120000)});
   const view=async(graph:Graph,cfg:ReturnType<typeof config>)=>{
     const state=await graph.getState(cfg);
@@ -23,13 +26,13 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
     return {messages,pending,status:pending.length?'awaiting_approval':'completed'};
   };
   app.post('/chat/conversations',async(req,res)=>{
-    const body=z.object({agent:z.literal('medical').default('medical')}).strict().parse(req.body||{});
+    const body=z.object({agent:z.literal(agentId).default(agentId)}).strict().parse(req.body||{});
     res.status(201).json(await store.create(res.locals.principal.ownerId,body.agent));
   });
-  app.get('/chat/conversations',async(_req,res)=>res.json(await store.list(res.locals.principal.ownerId)));
+  app.get('/chat/conversations',async(_req,res)=>res.json((await store.list(res.locals.principal.ownerId)).filter(row=>row.agent_id===agentId)));
   app.get('/chat/conversations/:id/messages',async(req,res)=>{
     const conversation=id.parse(req.params.id),{ownerId,token}=res.locals.principal;
-    const row=await store.get(ownerId,conversation);if(!row){res.status(404).json({error:'conversation not found'});return;}
+    const row=await store.get(ownerId,conversation);if(!row || row.agent_id!==agentId){res.status(404).json({error:'conversation not found'});return;}
     res.json(await view(graphFactory(token,row.agent_id),config(ownerId,conversation)));
   });
   const execute:express.RequestHandler=async(req,res,next)=>{
@@ -41,7 +44,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
         : z.object({requestId:id,conversationId:id,text:z.string().trim().min(1).max(4000)}).strict().parse(req.body);
       conversation=approval?id.parse(req.params.id):(body as {conversationId:string}).conversationId;
       const principal=res.locals.principal;owner=principal.ownerId;
-      const row=await store.get(owner,conversation);if(!row){res.status(404).json({error:'conversation not found'});return;}
+      const row=await store.get(owner,conversation);if(!row || row.agent_id!==agentId){res.status(404).json({error:'conversation not found'});return;}
       const fingerprint=createHash('sha256').update(JSON.stringify({approval,body})).digest('hex');
       const cached=await store.cached(conversation,body.requestId);
       if(cached){if(cached.fingerprint!==fingerprint){res.status(409).json({error:'request ID was already used'});return;}res.json(cached.result);return;}
@@ -74,6 +77,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
     finally {if(claimed)await store.release(owner,conversation);}
   };
   app.post('/chat/messages',execute);app.post('/chat/approvals/:id',execute);
+  if(agentId==='medical'){
   const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024}});
   app.post('/chat/documents',upload.single('file'),async(req,res)=>{
     if(!req.file || !['application/pdf','image/png','image/jpeg','image/webp'].includes(req.file.mimetype)){res.status(400).json({error:'upload a PDF, PNG, JPEG or WebP file'});return;}
@@ -81,6 +85,7 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
     const result=await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents','POST',form);res.status(202).json(result);
   });
   app.get('/chat/documents/:id',async(req,res)=>res.json(await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents/'+id.parse(req.params.id))));
+  }
   app.use((error:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{
     if (error instanceof multer.MulterError) {
       res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({error:error.code === 'LIMIT_FILE_SIZE' ? 'File must be 10 MB or smaller' : 'Invalid upload'});return;
