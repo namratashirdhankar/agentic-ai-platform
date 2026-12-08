@@ -1,0 +1,81 @@
+import express from 'express';
+import { createHash } from 'node:crypto';
+import { HumanMessage } from '@langchain/core/messages';
+import { Command } from '@langchain/langgraph';
+import { z } from 'zod';
+import { authenticate } from './auth.js';
+import { DocumentClient, ApiError } from './client.js';
+import { ConversationStore } from './store.js';
+import { buildAgent } from './graph.js';
+type Graph=ReturnType<typeof buildAgent>;
+const id=z.string().uuid();
+export type GraphFactory=(token:string,agent:string)=>Graph;
+export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string}) {
+  const app=express();app.disable('x-powered-by');app.use(express.json({limit:'64kb'}));
+  app.get('/health',(_req,res)=>res.json({status:'ok'}));app.use('/chat',authenticate(tokens));
+  const config=(owner:string,conversation:string)=>({configurable:{thread_id:createHash('sha256').update(owner+'\0'+conversation).digest('hex')},recursionLimit:80,signal:AbortSignal.timeout(120000)});
+  const view=async(graph:Graph,cfg:ReturnType<typeof config>)=>{
+    const state=await graph.getState(cfg);
+    const pending=state.tasks.flatMap(t=>t.interrupts||[]).map(i=>({interruptId:i.id,...i.value as object}));
+    const messages=(state.values.messages||[]).filter((m:any)=>['human','ai'].includes(m._getType())).filter((m:any)=>typeof m.content==='string' && m.content)
+      .map((m:any)=>({id:m.id,role:m._getType()==='human'?'user':'assistant',content:m.content}));
+    return {messages,pending,status:pending.length?'awaiting_approval':'completed'};
+  };
+  app.post('/chat/conversations',async(req,res)=>{
+    const body=z.object({agent:z.literal('medical').default('medical')}).strict().parse(req.body||{});
+    res.status(201).json(await store.create(res.locals.principal.ownerId,body.agent));
+  });
+  app.get('/chat/conversations',async(_req,res)=>res.json(await store.list(res.locals.principal.ownerId)));
+  app.get('/chat/conversations/:id/messages',async(req,res)=>{
+    const conversation=id.parse(req.params.id),{ownerId,token}=res.locals.principal;
+    const row=await store.get(ownerId,conversation);if(!row){res.status(404).json({error:'conversation not found'});return;}
+    res.json(await view(graphFactory(token,row.agent_id),config(ownerId,conversation)));
+  });
+  const execute:express.RequestHandler=async(req,res,next)=>{
+    let claimed=false,conversation='',owner='';
+    try {
+      const approval=req.path.startsWith('/chat/approvals/');
+      const body=approval
+        ? z.object({requestId:id,callId:z.string().min(1),approved:z.boolean(),args:z.record(z.string(),z.unknown()).optional()}).strict().parse(req.body)
+        : z.object({requestId:id,conversationId:id,text:z.string().trim().min(1).max(4000)}).strict().parse(req.body);
+      conversation=approval?id.parse(req.params.id):(body as {conversationId:string}).conversationId;
+      const principal=res.locals.principal;owner=principal.ownerId;
+      const row=await store.get(owner,conversation);if(!row){res.status(404).json({error:'conversation not found'});return;}
+      const fingerprint=createHash('sha256').update(JSON.stringify({approval,body})).digest('hex');
+      const cached=await store.cached(conversation,body.requestId);
+      if(cached){if(cached.fingerprint!==fingerprint){res.status(409).json({error:'request ID was already used'});return;}res.json(cached.result);return;}
+      claimed=await store.claim(owner,conversation);if(!claimed){res.status(409).json({error:'conversation is busy; retry shortly'});return;}
+      // Re-check after acquiring the lease to cover concurrent duplicates.
+      const second=await store.cached(conversation,body.requestId);
+      if(second){if(second.fingerprint!==fingerprint){res.status(409).json({error:'request ID was already used'});return;}res.json(second.result);return;}
+      const graph=graphFactory(principal.token,row.agent_id),cfg=config(owner,conversation);
+      const snapshot=await view(graph,cfg);
+      let input:any;
+      if(approval){
+        const b=body as {approved:boolean,args?:Record<string,unknown>,callId:string};
+        const pending=snapshot.pending[0] as {callId?:string,args?:Record<string,unknown>}|undefined;
+        if(!pending || pending.callId!==b.callId){res.status(409).json({error:'approval is no longer pending'});return;}
+        if(b.args && ['id','documentId','version'].some(key=>JSON.stringify(b.args?.[key])!==JSON.stringify(pending.args?.[key]))){res.status(400).json({error:'approval cannot change the target record or version'});return;}
+        input=new Command({resume:{approved:b.approved,args:b.args}});
+      }else{
+        if(snapshot.pending.length){res.status(409).json({error:'review the pending action first'});return;}
+        input={messages:[new HumanMessage((body as {text:string}).text)],steps:0};
+      }
+      // SSE is opt-in; final state is also persisted and can be read after reconnect.
+      const streaming=Boolean(req.get('accept')?.includes('text/event-stream'));
+      if(streaming){res.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive'});res.flushHeaders();res.write('event: status\ndata: {"status":"running"}\n\n');}
+      for await(const update of await graph.stream(input,{...cfg,streamMode:'updates'})){
+        if(streaming)res.write('event: status\ndata: '+JSON.stringify({node:Object.keys(update)[0]})+'\n\n');
+      }
+      const result=await view(graph,cfg);await store.save(conversation,body.requestId,fingerprint,result);
+      if(streaming){res.write('event: result\ndata: '+JSON.stringify(result)+'\n\n');res.end();}else res.json(result);
+    }catch(error){if(res.headersSent){res.write('event: error\ndata: {"error":"Execution failed; reload conversation state"}\n\n');res.end();}else next(error);}
+    finally {if(claimed)await store.release(owner,conversation);}
+  };
+  app.post('/chat/messages',execute);app.post('/chat/approvals/:id',execute);
+  app.use((error:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{
+    const status=error instanceof z.ZodError?400:error instanceof ApiError?error.status:500;
+    res.status(status).json({error:status===400?'invalid input':status===500?'internal error':(error as Error).message});
+  });
+  return app;
+}
