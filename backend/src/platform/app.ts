@@ -1,4 +1,5 @@
 import express from 'express';
+import multer from 'multer';
 import { createHash } from 'node:crypto';
 import { HumanMessage } from '@langchain/core/messages';
 import { Command } from '@langchain/langgraph';
@@ -73,6 +74,13 @@ export function createApp({tokens,store,graphFactory,documentApiUrl}:{tokens:Rec
     finally {if(claimed)await store.release(owner,conversation);}
   };
   app.post('/chat/messages',execute);app.post('/chat/approvals/:id',execute);
+  const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024}});
+  app.post('/chat/documents',upload.single('file'),async(req,res)=>{
+    if(!req.file || !['application/pdf','image/png','image/jpeg','image/webp'].includes(req.file.mimetype)){res.status(400).json({error:'upload a PDF, PNG, JPEG or WebP file'});return;}
+    const form=new FormData();form.append('file',new Blob([new Uint8Array(req.file.buffer)],{type:req.file.mimetype}),req.file.originalname);
+    const result=await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents','POST',form);res.status(202).json(result);
+  });
+  app.get('/chat/documents/:id',async(req,res)=>res.json(await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents/'+id.parse(req.params.id))));
   app.use((error:unknown,_req:express.Request,res:express.Response,_next:express.NextFunction)=>{
     const status=error instanceof z.ZodError?400:error instanceof ApiError?error.status:500;
     res.status(status).json({error:status===400?'invalid input':status===500?'internal error':(error as Error).message});
