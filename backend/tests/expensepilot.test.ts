@@ -223,3 +223,26 @@ test('every finance read tool uses a fixed owned API operation and validated inp
   await assert.rejects(run('get_transaction',{id:'../x'}));
   assert.equal(calls.length,3);
 });
+
+test('re-proposing a write whose outcome was unknown reuses its operation ID so the service can dedupe it',async()=>{
+  const { MemorySaver }=await import('@langchain/langgraph');
+  const seen:string[]=[];let fail=true;
+  const client=new DocumentClient('https://expense.example/agent/tools/','token',async(_url,init)=>{
+    seen.push(JSON.parse(String(init?.body)).operationId);
+    return fail?new Response('bad gateway',{status:502}):Response.json({id:'tx-1',version:1});
+  });
+  const proposal={type:'EXPENSE',amount:80,description:'Tea',occurredAt:'2026-12-07T16:00:00+05:30'};
+  let turn=0;
+  const model={invoke:async()=>{turn++;
+    if(turn===1||turn===3)return new AIMessage({content:'',tool_calls:[{name:'create_transaction',id:'c'+turn,args:proposal}]});
+    return new AIMessage('ok');}};
+  const graph=buildAgent({model,tools:expensePilotTools(client),writes:expensePilotWriteTools,prompt:expensePilotPrompt,checkpointer:new MemorySaver()});
+  const config={configurable:{thread_id:'finance-retry'}};
+  await graph.invoke({messages:[new HumanMessage('add tea 80')]},config);
+  await graph.invoke(new Command({resume:{approved:true}}),config);
+  fail=false;
+  await graph.invoke({messages:[new HumanMessage('add tea 80 again')]},config);
+  await graph.invoke(new Command({resume:{approved:true}}),config);
+  assert.equal(seen.length,2);
+  assert.equal(seen[0],seen[1],'the retried proposal must reuse the unknown write operation ID');
+});
