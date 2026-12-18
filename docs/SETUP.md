@@ -5,7 +5,7 @@ The agent platform runs a LangGraph agent API backed by PostgreSQL. Two domains 
 - **Medical** (`/chat/...`): prescription records, document upload proxy and the medical chat UI.
 - **ExpensePilot finance** (`/expensepilot/chat/...`): transactions, categories and spending summaries. Mounted only when `AGENT_SHARED_SECRET` is set. The ExpensePilot Worker proxies `/agent/platform` to it.
 
-Every write (create, update, delete) pauses for human approval. Model calls go through an OpenAI-compatible provider: **LLM Gateway** (default), **OpenRouter** or direct OpenAI.
+Every write (create, update, delete) pauses for human approval. Model calls go through **LLM Gateway** (default), **OpenRouter**, direct OpenAI or **Google Gemini**.
 
 ## 1. Configure the model
 
@@ -22,8 +22,9 @@ Set one provider key in `.env`:
 | LLM Gateway (https://llmgateway.io) | `LLM_GATEWAY_API_KEY` | `LLM_GATEWAY_MODEL` (`gpt-4o-mini`) | `LLM_GATEWAY_BASE_URL` (`https://api.llmgateway.io/v1`) |
 | OpenRouter (https://openrouter.ai) | `OPENROUTER_API_KEY` | `OPENROUTER_MODEL` (`openai/gpt-4o-mini`) | `OPENROUTER_BASE_URL` (`https://openrouter.ai/api/v1`) |
 | OpenAI | `OPENAI_API_KEY` | `OPENAI_MODEL` (`gpt-4o-mini`) | fixed |
+| Google Gemini | `GEMINI_API_KEY` | `GEMINI_MODEL` (`gemini-2.5-flash`) | fixed |
 
-Selection: when `LLM_PROVIDER` is `gateway`, `openrouter` or `openai`, that provider is used and its key is required. When `LLM_PROVIDER` is empty, the first provider with a key wins, in the order gateway, OpenRouter, OpenAI. Any other `LLM_PROVIDER` value fails at startup.
+Selection: when `LLM_PROVIDER` is `gateway`, `openrouter`, `openai` or `gemini`, that provider is used and its key is required. When `LLM_PROVIDER` is empty, the first provider with a key wins, in the order gateway, OpenRouter, OpenAI, Gemini. Any other `LLM_PROVIDER` value fails at startup.
 
 OpenRouter model ids are provider-prefixed, for example `openai/gpt-4o-mini` or `anthropic/claude-haiku-4-5`.
 

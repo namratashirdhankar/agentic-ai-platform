@@ -23,7 +23,7 @@ test('LLM_PROVIDER forces the chosen provider and rejects unknown names', () => 
 });
 
 test('no provider key gives a clear startup error', () => {
-  assert.throws(() => createChatModel({ OPENROUTER_API_KEY: ' ' }), /Set LLM_GATEWAY_API_KEY, OPENROUTER_API_KEY or OPENAI_API_KEY/);
+  assert.throws(() => createChatModel({ OPENROUTER_API_KEY: ' ' }), /Set LLM_GATEWAY_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY/);
 });
 
 test('an OpenRouter chat call hits /chat/completions with Bearer auth and a provider-prefixed model', async () => {
