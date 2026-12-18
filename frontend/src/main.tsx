@@ -9,13 +9,14 @@ const toolLabels:Record<string,string>={search_prescriptions:'Searching your pre
   create_prescription:'Saving your reviewed record…',update_prescription:'Saving your correction…',delete_prescription:'Deleting the record…'};
 function progressLabel(value:{node?:string,tool?:string}){
   if(value.tool)return toolLabels[value.tool]||'Working…';
-  return value.node==='agent'?'Thinking…':value.node==='review'?'Preparing your review…':'Reading records…';
+  // A step paused for approval is reported as the __interrupt__ update.
+  return value.node==='agent'?'Thinking…':value.node==='review'||value.node==='__interrupt__'?'Preparing your review…':'Reading records…';
 }
 function App(){
   const [token,setToken]=useState(''),[connected,setConnected]=useState(false),[conversations,setConversations]=useState<any[]>([]),[active,setActive]=useState('');
   const [view,setView]=useState<View>({messages:[],pending:[],status:'ready'}),[text,setText]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[status,setStatus]=useState('Ready');
   const [streamed,setStreamed]=useState('');
-  const [preview,setPreview]=useState<{url:string,type:string,name:string}|null>(null);const tail=useRef<HTMLDivElement>(null);
+  const [preview,setPreview]=useState<{url:string,type:string,name:string,open?:boolean}|null>(null);const tail=useRef<HTMLDivElement>(null);
   useEffect(()=>{tail.current?.scrollIntoView({behavior:'smooth'});},[view,status,streamed]);
   useEffect(()=>()=>{if(preview)URL.revokeObjectURL(preview.url);},[preview]);
   async function api(path:string,method='GET',body?:unknown){
@@ -29,13 +30,13 @@ function App(){
     const response=await fetch('/chat'+path,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json',accept:'text/event-stream'},body:JSON.stringify(body)});
     if(!response.ok){const data=await response.json().catch(()=>({}));throw new Error(data.error||'Request failed');}
     if(!response.headers.get('content-type')?.includes('text/event-stream'))return response.json();
-    const reader=response.body!.getReader(),decoder=new TextDecoder();let buffer='',result:View|undefined;
+    const reader=response.body!.getReader(),decoder=new TextDecoder();let buffer='',result:View|undefined,turnEnded=false;
     try{
       for(;;){const chunk=await reader.read();if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true});
         let boundary:number;while((boundary=buffer.indexOf('\n\n'))>=0){const event=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);
           const type=event.match(/^event: (.+)$/m)?.[1],data=event.match(/^data: (.+)$/m)?.[1];if(!data)continue;const value=JSON.parse(data);
-          if(type==='token')setStreamed(old=>old+value.text);
-          else if(type==='status')setStatus(progressLabel(value));
+          if(type==='token'){const separate=turnEnded;turnEnded=false;setStreamed(old=>(separate&&old?old+'\n\n':old)+value.text);}
+          else if(type==='status'){if(value.node==='agent')turnEnded=true;setStatus(progressLabel(value));}
           else if(type==='error')throw new Error(value.error||'Execution failed; reload conversation state');
           else if(type==='result')result=value;
         }
@@ -46,12 +47,12 @@ function App(){
   }
   async function showSource(documentId:string){
     try{const response=await fetch(`/chat/documents/${documentId}/source`,{headers:{authorization:`Bearer ${token}`}});
-      if(!response.ok)throw new Error('Source document could not be opened');const blob=await response.blob();setPreview({url:URL.createObjectURL(blob),type:blob.type,name:`Document ${documentId.slice(0,8)}`});
+      if(!response.ok)throw new Error('Source document could not be opened');const blob=await response.blob();setPreview({url:URL.createObjectURL(blob),type:blob.type,name:`Document ${documentId.slice(0,8)}`,open:true});
     }catch(e){setError((e as Error).message);}
   }
-  async function connect(){setError('');try{setConversations(await api('/conversations'));setConnected(true);}catch(e){setError((e as Error).message);}}
+  async function connect(){setError('');try{setConversations(await api('/conversations'));setConnected(true);}catch(e){const message=(e as Error).message;setError(message==='authentication required'?'That access token was not accepted. Check it and try again.':message);}}
   async function createConversation(){const row=await api('/conversations','POST',{agent:'medical'});setConversations(old=>[row,...old]);setActive(row.id);setView({messages:[],pending:[],status:'ready'});return row.id;}
-  async function openConversation(id:string){if(busy)return;setError('');try{setView(await api(`/conversations/${id}/messages`));setActive(id);}catch(e){setError((e as Error).message);}}
+  async function openConversation(id:string){if(busy)return;setError('');try{setView(await api(`/conversations/${id}/messages`));if(id!==active)setPreview(null);setActive(id);}catch(e){setError((e as Error).message);}}
   async function message(value:string,conversation?:string){
     setError('');setBusy(true);setStatus('Reading records…');
     try{const id=conversation||active||await createConversation();const result=await stream('/messages',{conversationId:id,requestId:crypto.randomUUID(),text:value});setView(result);setText('');setStatus(result.pending.length?'Your review is needed':'Ready');}
@@ -69,15 +70,15 @@ function App(){
       let ready=false;for(let i=0;i<120;i++){const current=await api(`/documents/${doc.id}`);if(current.status==='failed')throw new Error('Document processing failed. Try a clearer image.');if(current.status==='completed'){ready=true;break;}await new Promise(resolve=>setTimeout(resolve,1000));}
       if(!ready)throw new Error(`Document ${doc.id} is still processing. Ask about it again shortly.`);
       const conversation=active||await createConversation();await message(`Extract the uploaded document ${doc.id}. Propose saving only its documented prescription details for my review. Do not invent missing information.`,conversation);
-    }catch(e){setError((e as Error).message);}finally{setBusy(false);setStatus('Ready');}
+    }catch(e){setError((e as Error).message);setStatus('Ready');}finally{setBusy(false);}
   }
   if(!connected)return <main className="connect"><div className="logo">a<span>·</span></div><div className="eyebrow">AGENTIC AI PLATFORM</div><h1>A workspace for<br/>your intelligent agents.</h1><p>Start with your medical records. Extract, review and find the details that matter.</p><label htmlFor="token">Your access token</label><input id="token" type="password" value={token} onChange={e=>setToken(e.target.value)} placeholder="Enter your provisioned access token"/><button onClick={connect} disabled={!token.trim()}>Open workspace <span>↗</span></button><small>Your token stays in memory for this session.</small>{error&&<p role="alert" className="error">{error}</p>}</main>;
-  return <div className="layout"><aside><div className="brand"><div className="logo small">a<span>·</span></div><b>agentic<span> / platform</span></b></div><div className="workspace"><span className="dot"/> Personal workspace</div><div className="eyebrow navlabel">ACTIVE AGENT</div><div className="agent"><span className="agenticon">✚</span><div><b>Medical records</b><small>Document intelligence</small></div><span className="live"/></div><button className="new" disabled={busy} onClick={()=>createConversation().catch(e=>setError(e.message))}>＋ New conversation</button><div className="eyebrow navlabel">CONVERSATIONS</div><nav>{conversations.length===0?<p className="muted">Your conversations will appear here.</p>:conversations.map((c,i)=><button className={active===c.id?'selected':''} key={c.id} onClick={()=>openConversation(c.id)}>◌ <span>Record conversation {conversations.length-i}</span><small>{new Date(c.created_at).toLocaleDateString('en-IN',{day:'numeric',month:'short'})}</small></button>)}</nav><div className="sidebarfoot"><span className="avatar">N</span><div><b>Personal session</b><small>Private access</small></div><button aria-label="Disconnect" onClick={()=>{setToken('');setConnected(false);setActive('');setView({messages:[],pending:[],status:'ready'});setPreview(null);}}>↗</button></div></aside>
+  return <div className="layout"><aside><div className="brand"><div className="logo small">a<span>·</span></div><b>agentic<span> / platform</span></b></div><div className="workspace"><span className="dot"/> Personal workspace</div><div className="eyebrow navlabel">ACTIVE AGENT</div><div className="agent"><span className="agenticon">✚</span><div><b>Medical records</b><small>Document intelligence</small></div><span className="live"/></div><button className="new" disabled={busy} onClick={()=>{setError('');setPreview(null);createConversation().catch(e=>setError(e.message));}}>＋ New conversation</button><div className="eyebrow navlabel">CONVERSATIONS</div><nav>{conversations.length===0?<p className="muted">Your conversations will appear here.</p>:conversations.map((c,i)=><button className={active===c.id?'selected':''} key={c.id} onClick={()=>openConversation(c.id)}>◌ <span>Record conversation {conversations.length-i}</span><small>{new Date(c.created_at).toLocaleDateString('en-IN',{day:'numeric',month:'short'})}</small></button>)}</nav><div className="sidebarfoot"><span className="avatar">N</span><div><b>Personal session</b><small>Private access</small></div><button aria-label="Disconnect" onClick={()=>{setToken('');setConnected(false);setActive('');setView({messages:[],pending:[],status:'ready'});setPreview(null);}}>↗</button></div></aside>
   <section className="main"><header><div><span className="eyebrow">MEDICAL RECORDS</span><h2>Your records, connected.</h2></div><span className="badge"><span className="dot"/> Review before saving</span></header><div className="chat">
   {view.messages.length===0&&<section className="welcome"><div className="welcomeicon">✳</div><span className="eyebrow">LESS SEARCHING. MORE CLARITY.</span><h1>Make sense of<br/>your medical records.</h1><p>Upload a prescription or ask a question about your saved documents. Every change is yours to review.</p><div className="suggestions">{['Find my recent prescriptions','Compare my last two prescriptions','Summarize my documented history'].map((q,i)=><button key={q} disabled={busy} onClick={()=>message(q)}><span>{['⌕','⇄','≡'][i]}</span>{q}<b>↗</b></button>)}</div></section>}
   {view.messages.map((m,i)=><article className={'message '+m.role} key={m.id||i}><span className="messageavatar">{m.role==='user'?'You':'✳'}</span><div><small>{m.role==='user'?'YOU':'MEDICAL RECORDS AGENT'}</small><p>{m.content}</p></div></article>)}
   {busy&&streamed&&<article className="message assistant" aria-live="polite"><span className="messageavatar">✳</span><div><small>MEDICAL RECORDS AGENT</small><p>{streamed}</p></div></article>}
-  {preview&&<details className="preview"><summary>Source document · {preview.name}</summary>{preview.type==='application/pdf'?<iframe title="Prescription source" src={preview.url}/>:<img alt="Uploaded prescription source" src={preview.url}/>}</details>}
+  {preview&&<details className="preview" key={preview.url} open={preview.open}><summary>Source document · {preview.name}</summary>{preview.type==='application/pdf'?<iframe title="Prescription source" src={preview.url}/>:<img alt="Uploaded prescription source" src={preview.url}/>}</details>}
   {!!view.sources?.length&&<div className="sources">{view.sources.map(source=><button key={source} onClick={()=>showSource(source)}>↗ Open source {source.slice(0,8)}</button>)}</div>}
   {view.pending.map(p=><Approval key={p.callId} proposal={p} busy={busy} onDecide={approve}/>)}
   {error&&<div role="alert" className="error">{error}{active&&<button onClick={()=>openConversation(active)}>Reload conversation</button>}</div>}<div ref={tail}/></div>

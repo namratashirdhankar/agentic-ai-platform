@@ -42,7 +42,8 @@ export function medicalTools(client:DocumentClient) {
       prescription.omit({documentId:true}).partial().extend({id,version:z.number().int().positive()}).strict(),
       ({id,...body})=>client.request('prescriptions/'+id,'PATCH',body)),
     make('delete_prescription','Propose soft-deleting a record at its current version. Requires explicit human approval.',z.object({id,version:z.number().int().positive()}).strict(),
-      ({id,...body})=>client.request('prescriptions/'+id,'DELETE',{...body,confirm:true})),
+      // The document API answers a deletion with 204 and no body; without an explicit result the model would only see "undefined".
+      async({id,...body})=>{await client.request('prescriptions/'+id,'DELETE',{...body,confirm:true});return {deleted:true,id,version:body.version};}),
     make('compare_prescriptions','Compare two ordered prescription IDs (before, after) and return documented differences with source IDs.',
       z.object({ids:z.array(id).length(2)}).strict(),input=>client.request('prescriptions/compare','POST',input)),
   ];
