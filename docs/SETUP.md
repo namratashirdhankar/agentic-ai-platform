@@ -85,7 +85,15 @@ EXPENSEPILOT_PATH=/path/to/expense-tracker \
 
 Without `EXPENSEPILOT_PATH` this test is skipped.
 
-## 5. Verify
+## 5. Execution metrics
+
+Every chat and approval request records a metadata-only row in `agent_run_metrics`: request ID, agent, status, duration, model calls, tool calls, tool errors and token counts. Messages, tool arguments, owners and credentials are never stored or reported. The same fields are returned as `stats` in each conversation view.
+
+Runs are capped at 12 model steps, 20 tool calls per message and 8 tool calls per model turn.
+
+To also send these metrics to LangSmith, set `LANGSMITH_METADATA_TRACING=true` and `LANGSMITH_API_KEY` (optional `LANGSMITH_PROJECT`). Raw LangChain tracing stays disabled, and a reporting failure never fails the user's request.
+
+## 6. Verify
 
 ```bash
 npm run typecheck

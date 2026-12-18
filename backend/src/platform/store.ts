@@ -8,7 +8,8 @@ import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { PGlite } from '@electric-sql/pglite';
 import type { Pool } from 'pg';
 import { resolve } from 'node:path';
-import { agentConversations, agentRequests } from './schema.js';
+import { agentConversations, agentRequests, agentRunMetrics } from './schema.js';
+import { safeMetric, type RunMetric } from './telemetry.js';
 
 export class ConversationStore {
   private readonly db: PgDatabase<PgQueryResultHKT>;
@@ -51,5 +52,12 @@ export class ConversationStore {
   }
   async save(id: string, requestId: string, fingerprint: string, result: unknown) {
     await this.db.insert(agentRequests).values({ conversationId: id, requestId, fingerprint, result });
+  }
+  async recordMetric(metric: RunMetric) {
+    await this.db.insert(agentRunMetrics).values(safeMetric(metric)).onConflictDoNothing();
+  }
+  async metrics(requestId: string) {
+    const [row] = await this.db.select().from(agentRunMetrics).where(eq(agentRunMetrics.requestId, requestId)).limit(1);
+    return row;
   }
 }

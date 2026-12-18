@@ -6,6 +6,7 @@ import { createChatModel } from './platform/model.js';
 import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres';
 import { ConversationStore } from './platform/store.js';
 import { createApp } from './platform/app.js';
+import { metadataTracer } from './platform/telemetry.js';
 import { buildAgent } from './platform/graph.js';
 import { DocumentClient } from './platform/client.js';
 import { validateServiceUrl } from './platform/config.js';
@@ -22,18 +23,19 @@ const store=new ConversationStore(pool);await store.setup();
 const checkpointer=PostgresSaver.fromConnString(process.env.DATABASE_URL);await checkpointer.setup();
 const apiUrl=process.env.DOCUMENT_API_URL||'http://localhost:3000/api/v1/';
 const time='Current time: '+new Date().toISOString()+'; user timezone: Asia/Kolkata.';
+const telemetry=metadataTracer();
 const root=express();
 // ExpensePilot is mounted only when its shared secret is set; the Worker proxies /agent/platform to /expensepilot/chat.
 if(process.env.AGENT_SHARED_SECRET){
   const secret=process.env.AGENT_SHARED_SECRET;
   const expensePilotUrl=validateServiceUrl('EXPENSEPILOT_API_URL',process.env.EXPENSEPILOT_API_URL||'').toString();
-  root.use('/expensepilot',createApp({store,agentId:'expensepilot',documentApiUrl:expensePilotUrl,authenticateRequest:expensePilotAuthentication(secret),graphFactory:token=>{
+  root.use('/expensepilot',createApp({store,telemetry,agentId:'expensepilot',documentApiUrl:expensePilotUrl,authenticateRequest:expensePilotAuthentication(secret),graphFactory:token=>{
     const tools=expensePilotTools(new DocumentClient(expensePilotUrl,token));
     const model=createChatModel().bindTools(tools);
     return buildAgent({model,tools,writes:expensePilotWriteTools,prompt:expensePilotPrompt+'\n'+time,checkpointer,unknownOutcomeMessage:expensePilotUnknownOutcome});
   }}));
 }
-root.use(createApp({tokens,store,documentApiUrl:apiUrl,graphFactory:token=>{
+root.use(createApp({tokens,store,telemetry,documentApiUrl:apiUrl,graphFactory:token=>{
   const tools=medicalTools(new DocumentClient(apiUrl,token));
   const model=createChatModel().bindTools(tools);
   return buildAgent({model,tools,writes:writeTools,prompt:medicalPrompt+'\n'+time,checkpointer});

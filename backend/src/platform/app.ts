@@ -9,12 +9,13 @@ import { authenticate } from './auth.js';
 import { DocumentClient, ApiError } from './client.js';
 import { ConversationStore } from './store.js';
 import { buildAgent } from './graph.js';
+import type { Telemetry } from './telemetry.js';
 type Graph=ReturnType<typeof buildAgent>;
 const id=z.string().uuid();
 export type GraphFactory=(token:string,agent:string)=>Graph;
 // One app per agent domain. Each domain has its own authentication, conversations and routes.
-export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='medical',authenticateRequest}:{
-  tokens?:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,agentId?:string,authenticateRequest?:express.RequestHandler
+export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='medical',authenticateRequest,telemetry=async()=>{}}:{
+  tokens?:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,agentId?:string,authenticateRequest?:express.RequestHandler,telemetry?:Telemetry
 }) {
   const app=express();app.disable('x-powered-by');app.use(express.json({limit:'64kb'}));
   app.get('/health',(_req,res)=>res.json({status:'ok'}));app.use('/chat',authenticateRequest ?? authenticate(tokens));
@@ -34,7 +35,8 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
       }
     };
     for(const message of state.values.messages||[])if(message._getType()==='tool'){try{collect(JSON.parse(String(message.content)));}catch{}}
-    return {messages,pending,sources:[...sources],status:pending.length?'awaiting_approval':'completed'};
+    const v=state.values,stats={modelCalls:v.steps||0,toolCalls:v.toolCalls||0,toolErrors:v.toolErrors||0,inputTokens:v.inputTokens||0,outputTokens:v.outputTokens||0};
+    return {messages,pending,sources:[...sources],stats,status:pending.length?'awaiting_approval':'completed'};
   };
   app.post('/chat/conversations',async(req,res)=>{
     const body=z.object({agent:z.literal(agentId).default(agentId)}).strict().parse(req.body||{});
@@ -47,7 +49,7 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
     res.json(await view(graphFactory(token,row.agent_id),config(ownerId,conversation)));
   });
   const execute:express.RequestHandler=async(req,res,next)=>{
-    let claimed=false,conversation='',owner='';
+    let claimed=false,conversation='',owner='';const started=Date.now();
     try {
       const approval=req.path.startsWith('/chat/approvals/');
       const body=approval
@@ -74,7 +76,7 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
         input=new Command({resume:{approved:b.approved,args:b.args}});
       }else{
         if(snapshot.pending.length){res.status(409).json({error:'review the pending action first'});return;}
-        input={messages:[new HumanMessage((body as {text:string}).text)],steps:0};
+        input={messages:[new HumanMessage((body as {text:string}).text)],steps:0,toolCalls:0,toolErrors:0,inputTokens:0,outputTokens:0};
       }
       // SSE is opt-in; final state is also persisted and can be read after reconnect.
       const streaming=Boolean(req.get('accept')?.includes('text/event-stream'));
@@ -83,6 +85,9 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
         if(streaming)res.write('event: status\ndata: '+JSON.stringify({node:Object.keys(update)[0]})+'\n\n');
       }
       const result=await view(graph,cfg);await store.save(conversation,body.requestId,fingerprint,result);
+      // Metrics never block or fail the user's request.
+      const metric={requestId:body.requestId,agentId,status:result.status,durationMs:Date.now()-started,...result.stats};
+      try{await store.recordMetric(metric);await telemetry(metric);}catch{console.warn('Metadata reporting unavailable');}
       if(streaming){res.write('event: result\ndata: '+JSON.stringify(result)+'\n\n');res.end();}else res.json(result);
     }catch(error){if(res.headersSent){res.write('event: error\ndata: {"error":"Execution failed; reload conversation state"}\n\n');res.end();}else next(error);}
     finally {if(claimed)await store.release(owner,conversation);}
