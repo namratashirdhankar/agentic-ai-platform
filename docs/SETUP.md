@@ -100,8 +100,20 @@ npm run typecheck
 TEST_DATABASE_URL=postgresql://agent:agent@127.0.0.1:5433/agents npm test
 ```
 
-Skipped tests:
+Some tests need an external checkout or database and are skipped without them:
 
-- `expensepilot-cross-service.test.ts` is skipped unless `EXPENSEPILOT_PATH` is set.
+| Test | Needs | Covers |
+| --- | --- | --- |
+| `document-platform.test.ts` | `DOCUMENT_PLATFORM_PATH`: a checkout of ai-document-intelligence-platform with `npm ci` run | Medical agent against the real document API and worker: upload, extract, approval, save, index, hybrid search, source download |
+| `expensepilot-cross-service.test.ts` | `EXPENSEPILOT_PATH`: a checkout of expense-tracker with `npm ci` run | ExpensePilot session, approval and owned transaction APIs |
+| `checkpoint-postgres.test.ts` | `TEST_DATABASE_URL` | Pending approvals survive a restart |
+
+```bash
+DOCUMENT_PLATFORM_PATH=../ai-document-intelligence-platform \
+EXPENSEPILOT_PATH=../expense-tracker \
+TEST_DATABASE_URL=postgresql://agent:agent@127.0.0.1:5433/agents npm test
+```
+
+CI (`.github/workflows/ci.yml`) runs all of them. The ExpensePilot repository is private, so CI checks it out only when the `EXPENSEPILOT_REPO_TOKEN` secret (a read-only token for expense-tracker) is set.
 
 Frontend end-to-end tests run with `npm run build:ui && npm run test:ui` (Playwright).
