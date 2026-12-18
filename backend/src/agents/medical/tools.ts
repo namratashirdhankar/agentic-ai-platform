@@ -12,6 +12,11 @@ const query = (value:Record<string,unknown>) => new URLSearchParams(Object.entri
 export function medicalTools(client:DocumentClient) {
   const make = (name:string,description:string,schema:z.ZodType<any>,invoke:(input:any)=>Promise<unknown>) => tool(async input=>JSON.stringify(await invoke(input)),{ name,description,schema });
   return [
+    make('index_document','Index an owned processed document for semantic search using configured embeddings. Call after saving or when search has no indexed evidence.',
+      z.object({documentId:id}).strict(),input=>client.request(`documents/${input.documentId}/index`,'POST',{})),
+    make('semantic_search','Search indexed document text by meaning or hybrid keyword and vector retrieval. Return quoted evidence with source document and chunk IDs.',
+      z.object({query:z.string().min(1).max(2000),limit:z.number().int().min(1).max(20).optional(),mode:z.enum(['semantic','hybrid','keyword']).optional()}).strict(),
+      input=>client.request('search/semantic','POST',input)),
     make('search_prescriptions','Search your stored prescriptions by documented medicine, doctor or inclusive dates. Results are paginated.',filters,
       input=>client.request('prescriptions?'+query(input))),
     make('get_prescription','Retrieve a prescription by ID, including version and source document.',z.object({id}).strict(),input=>client.request('prescriptions/'+input.id)),
