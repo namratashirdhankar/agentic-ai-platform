@@ -4,9 +4,19 @@ import { DocumentClient } from '../../platform/client.js';
 const id = z.string().uuid();
 // Models often write "None" or "N/A" for a missing field. That text would be saved as data, so it is rejected
 // and the model must send null. A refine keeps the JSON schema the model sees unchanged; a transform would not.
-const placeholder = /^(none|null|n\/a|na|nil|not (specified|mentioned|available|recorded)|-+)$/i;
-const nullable = z.string().trim().min(1).max(2000).refine(value => !placeholder.test(value), { message: 'Use null for a missing value, not a placeholder such as "None"' }).nullable().optional();
-export const medicine = z.object({ name:z.string().trim().min(1).max(2000),dosage:nullable,frequency:nullable,duration:nullable,instructions:nullable }).strict();
+// The list matches the document platform's: compared case-insensitively, with internal whitespace collapsed
+// and one trailing period ignored. Only whole values match, so "Na 135" or "Nil by mouth" are kept.
+const placeholders = new Set(['none','null','n/a','na','n.a','nil','unknown','not specified','not mentioned','not available',
+  'not provided','not recorded','not applicable']);
+export const isPlaceholder = (value:string) => {
+  const text = value.trim().replace(/\s+/g,' ').toLowerCase().replace(/\.$/,'');
+  return placeholders.has(text) || /^[-\u2013\u2014]+$/.test(text);
+};
+const text = z.string().trim().min(1).max(2000);
+const notPlaceholder = { message: 'Use null for a missing value, not a placeholder such as "None"' };
+const nullable = text.refine(value => !isPlaceholder(value), notPlaceholder).nullable().optional();
+export const medicine = z.object({ name:text.refine(value => !isPlaceholder(value), { message: 'Give the medicine name as written; leave out a medicine with no name' }),
+  dosage:nullable,frequency:nullable,duration:nullable,instructions:nullable }).strict();
 export const prescription = z.object({ documentId:id,prescriptionDate:z.string().date().nullable().optional(),doctorName:nullable,diagnosis:nullable,notes:nullable,
   medicines:z.array(medicine).min(1).max(100),verificationStatus:z.enum(['pending','verified','rejected']).optional() }).strict();
 const filters = z.object({ medicine:z.string().optional(),doctor:z.string().optional(),fromDate:z.string().date().optional(),toDate:z.string().date().optional(),

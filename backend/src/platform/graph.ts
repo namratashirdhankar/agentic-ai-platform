@@ -4,7 +4,9 @@ import type { StructuredToolInterface } from '@langchain/core/tools';
 import type { RunnableConfig } from '@langchain/core/runnables';
 import { createHash, randomUUID } from 'node:crypto';
 import { ApiError } from './client.js';
-type Call = {name:string,id:string,args:Record<string,unknown>,operationKey?:string};
+// invalid: field errors found when the model proposed this write. Set only by the agent node, so calls checkpointed
+// before this field existed carry no mark and still go to human review.
+type Call = {name:string,id:string,args:Record<string,unknown>,operationKey?:string,invalid?:string};
 export const State = Annotation.Root({
   messages:Annotation<BaseMessage[]>({reducer:messagesStateReducer,default:()=>[]}),
   calls:Annotation<Call[]>({reducer:(_a,b)=>b,default:()=>[]}),
@@ -25,6 +27,13 @@ function stableJson(value:unknown):string{
   if(value && typeof value==='object')return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+stableJson((value as Record<string,unknown>)[k])).join(',')+'}';
   return JSON.stringify(value)??'null';
 }
+type Schema={safeParse?:(v:unknown)=>{success:boolean,error?:{issues:{path:PropertyKey[],message:string}[]}}};
+// Field errors the tool's own schema reports for these arguments, or undefined when they are valid.
+function schemaIssues(tool:StructuredToolInterface|undefined,args:unknown):string|undefined{
+  const checked=(tool as {schema?:Schema}|undefined)?.schema?.safeParse?.(args);
+  if(!checked || checked.success)return undefined;
+  return (checked.error?.issues||[]).map(i=>(i.path.map(String).join('.')||'input')+': '+i.message).join('; ')||'input: invalid';
+}
 export interface Model { invoke(messages:BaseMessage[],config?:RunnableConfig):Promise<AIMessage> }
 // Shown to the model when a write may have been applied but its response was lost.
 const defaultUnknownOutcome='The change may have been saved. Read the current records before proposing it again; do not claim success or failure.';
@@ -42,18 +51,19 @@ export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySav
       if((response.tool_calls||[]).length>maxCallsPerTurn)return {messages:[new AIMessage('Too many tool operations proposed. Please narrow your request.')],calls:[],cursor:0,steps:s.steps+1,...usage};
       // One key per model turn; it is checkpointed with the calls so replays after approval reuse the same operation IDs.
       const operationKey=randomUUID();
-      const calls=(response.tool_calls||[]).map((c,i)=>({name:c.name,id:c.id||`call-${s.steps}-${i}`,args:c.args,operationKey}));
+      // A write proposal that its own tool would reject is marked here, never shown to the reviewer, and returned to the model with the reasons.
+      const calls=(response.tool_calls||[]).map((c,i)=>{
+        const call:Call={name:c.name,id:c.id||`call-${s.steps}-${i}`,args:c.args,operationKey};
+        const invalid=writes.has(c.name)?schemaIssues(registry.get(c.name),c.args):undefined;
+        return invalid?{...call,invalid}:call;
+      });
       return {messages:[response],calls,cursor:0,steps:s.steps+1,approval:null,...usage};
     })
     .addNode('review',async s=>{
       const call=s.calls[s.cursor];
-      // A proposal that its own tool would reject never reaches the reviewer; the model gets the reasons and can fix it.
-      const schema=(registry.get(call.name) as {schema?:{safeParse?:(v:unknown)=>{success:boolean,error?:{issues:{path:PropertyKey[],message:string}[]}}}}|undefined)?.schema;
-      const checked=schema?.safeParse?.(call.args);
-      if(checked && !checked.success){
-        const invalid=(checked.error?.issues||[]).map(i=>(i.path.map(String).join('.')||'input')+': '+i.message).join('; ');
-        return {approval:{approved:false,invalid}};
-      }
+      // Only calls the agent node marked invalid skip review. Unmarked calls, including ones paused before a deploy,
+      // always pause; the reviewed arguments are validated by the tool in the execute node.
+      if(call.invalid)return {approval:{approved:false,invalid:call.invalid}};
       // Pause before any side effect. Resume is accepted only by the authenticated API.
       const decision=interrupt({callId:call.id,tool:call.name,args:call.args});
       if(!decision || typeof decision.approved!=='boolean') throw new Error('Explicit approval decision required');
@@ -68,11 +78,14 @@ export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySav
       else if(!tool) content=JSON.stringify({error:'unsupported_tool'});
       else {
         const args=s.approval?.args ?? call.args;
+        const rejected=writes.has(call.name)?schemaIssues(tool,args):undefined;
         const argsKey=createHash('sha256').update(call.name+'\0'+stableJson(args)).digest('hex');
         // Derived from checkpointed identifiers, so the model cannot choose idempotency keys.
         // A re-proposal of a write whose outcome was unknown reuses that write's operation ID.
         const operationId=s.unknownOps[argsKey] ?? createHash('sha256').update(String(config.configurable?.thread_id)+'\0'+(call.operationKey||'')+'\0'+call.id).digest('hex');
-        try { content=String(await tool.invoke(args,{...config,configurable:{...config.configurable,operationId}})); }
+        // Approved arguments the tool rejects (for example a reviewer's edit) are explained to the model and never sent.
+        if(rejected){failed=true;content=JSON.stringify({error:'invalid_arguments',message:'The reviewed values were rejected: '+rejected+'. Nothing was saved. Do not claim success.'});}
+        else try { content=String(await tool.invoke(args,{...config,configurable:{...config.configurable,operationId}})); }
         catch (error) {
           failed=true;
           const unknown=writes.has(call.name) && error instanceof ApiError && error.status >= 500;

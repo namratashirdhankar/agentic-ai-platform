@@ -14,17 +14,40 @@ type Graph=ReturnType<typeof buildAgent>;
 const id=z.string().uuid();
 export type GraphFactory=(token:string,agent:string)=>Graph;
 // Errors from the model provider (rate limits, quota, bad key, unknown model) carry an HTTP status from the provider's client.
-// They are reported as actionable 502/503 responses instead of a bare 500. The provider's message is never echoed.
+// They are reported as actionable 502/503/504 responses instead of a bare 500. The provider's message is never echoed.
+const busy='The AI model is busy right now. Try again in a minute.';
+const usedUp='The AI model provider\'s usage limit for this key is used up. Add credits or try again later.';
+const rejectedKey='The AI model provider rejected the API key or its credit limit. Check the provider key and its limit.';
+// Class names of model client errors raised before any HTTP status exists (OpenAI SDK, Google Generative AI SDK).
+const modelClientError=(error:object)=>{
+  for(let p=Object.getPrototypeOf(error);p&&p!==Object.prototype;p=Object.getPrototypeOf(p)){
+    const name=p.constructor?.name;
+    if(typeof name==='string'&&(/^APIConnection(Timeout)?Error$/.test(name)||name.startsWith('GoogleGenerativeAI')))return name;
+  }
+  return '';
+};
 export function modelFailure(error:unknown):{status:number,error:string}|null{
   if(!error||typeof error!=='object'||error instanceof ApiError||error instanceof z.ZodError||'expose' in error)return null;
-  const e=error as {status?:unknown,lc_error_code?:unknown,message?:unknown};
+  const e=error as {status?:unknown,lc_error_code?:unknown,message?:unknown,name?:unknown};
   const code=typeof e.lc_error_code==='string'?e.lc_error_code:'',status=typeof e.status==='number'?e.status:0;
+  const message=typeof e.message==='string'?e.message:'',name=typeof e.name==='string'?e.name:'',client=modelClientError(error);
+  // The 120 s request signal. The run stopped at a step boundary; nothing after it ran.
+  if(typeof DOMException!=='undefined'&&error instanceof DOMException&&name==='TimeoutError')
+    return {status:504,error:'The request took too long. Try a narrower question.'};
+  // Model client timeouts: LangChain rethrows the OpenAI SDK's timeout as a plain Error named TimeoutError.
+  if(!status&&(client==='APIConnectionTimeoutError'||(name==='TimeoutError'&&/timed out/i.test(message))))
+    return {status:504,error:'The AI model did not respond in time. Try again shortly.'};
+  if(!status&&(client==='APIConnectionError'||(client.startsWith('GoogleGenerativeAI')&&/fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|network/i.test(message))))
+    return {status:502,error:'Could not reach the AI model provider. Check the network and the provider URL.'};
   if(!code.startsWith('MODEL_')&&!status)return null;
-  const message=typeof e.message==='string'?e.message:'';
-  if(code==='MODEL_RATE_LIMIT'||status===429)return {status:503,error:/per-day|daily|quota|credits/i.test(message)
-    ?'The AI model provider\'s usage limit for this key is used up. Add credits or try again later.'
-    :'The AI model is busy right now. Try again in a minute.'};
-  if(code==='MODEL_AUTHENTICATION'||status===401||status===403)return {status:502,error:'The AI model provider rejected the API key or its credit limit. Check the provider key and its limit.'};
+  if(code==='MODEL_RATE_LIMIT'||status===429){
+    // A daily limit is used up; a per-minute or per-second limit (Gemini says so in the message or its RetryInfo) clears soon.
+    if(/per[-_ ]?day|daily/i.test(message))return {status:503,error:usedUp};
+    if(/per[-_ ]?(minute|second)|per[-_ ]?(min|sec)\b|requests per|retry in|RetryInfo/i.test(message))return {status:503,error:busy};
+    return {status:503,error:/quota|credits?\b|insufficient_quota|billing/i.test(message)?usedUp:busy};
+  }
+  if(code==='MODEL_AUTHENTICATION'||status===401||status===403)return {status:502,error:rejectedKey};
+  if(status===400&&/API key not valid|API_KEY_INVALID|invalid api key/i.test(message))return {status:502,error:rejectedKey};
   if(code==='MODEL_NOT_FOUND'||status===404)return {status:502,error:'The configured AI model was not found. Check the model name.'};
   return {status:502,error:'The AI model provider returned an error. Try again shortly.'};
 }
