@@ -81,8 +81,17 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
       // SSE is opt-in; final state is also persisted and can be read after reconnect.
       const streaming=Boolean(req.get('accept')?.includes('text/event-stream'));
       if(streaming){res.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive'});res.flushHeaders();res.write('event: status\ndata: {"status":"running"}\n\n');}
-      for await(const update of await graph.stream(input,{...cfg,streamMode:'updates'})){
-        if(streaming)res.write('event: status\ndata: '+JSON.stringify({node:Object.keys(update)[0]})+'\n\n');
+      const send=(event:string,data:unknown)=>{if(streaming&&!res.writableEnded)res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);};
+      // updates: one status per graph step. messages: model tokens, so answers appear while they are generated.
+      // Only text from the agent node is streamed; tool results and tool-call arguments never are.
+      for await(const [mode,chunk] of await graph.stream(input,{...cfg,streamMode:streaming?['updates','messages']:['updates']}) as AsyncIterable<[string,any]>){
+        if(mode==='updates'){
+          const node=Object.keys(chunk)[0],tool=node==='execute'?chunk.execute?.messages?.[0]?.name:undefined;
+          send('status',tool?{node,tool}:{node});
+        }else if(mode==='messages'){
+          const [message,meta]=chunk;
+          if(meta?.langgraph_node==='agent'&&typeof message?.content==='string'&&message.content&&!message.tool_call_chunks?.length)send('token',{text:message.content});
+        }
       }
       const result=await view(graph,cfg);await store.save(conversation,body.requestId,fingerprint,result);
       // Metrics never block or fail the user's request.

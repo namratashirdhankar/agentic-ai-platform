@@ -4,15 +4,45 @@ import './style.css';
 type Message={role:string,content:string,id?:string};
 type Proposal={callId:string,interruptId:string,tool:string,args:Record<string,any>};
 type View={messages:Message[],pending:Proposal[],status:string,sources?:string[]};
+const toolLabels:Record<string,string>={search_prescriptions:'Searching your prescriptions…',get_prescription:'Opening a prescription…',get_medical_history:'Reading your medical history…',
+  extract_document:'Reading your document…',compare_prescriptions:'Comparing prescriptions…',index_document:'Indexing your document for search…',semantic_search:'Searching your documents…',
+  create_prescription:'Saving your reviewed record…',update_prescription:'Saving your correction…',delete_prescription:'Deleting the record…'};
+function progressLabel(value:{node?:string,tool?:string}){
+  if(value.tool)return toolLabels[value.tool]||'Working…';
+  return value.node==='agent'?'Thinking…':value.node==='review'?'Preparing your review…':'Reading records…';
+}
 function App(){
   const [token,setToken]=useState(''),[connected,setConnected]=useState(false),[conversations,setConversations]=useState<any[]>([]),[active,setActive]=useState('');
   const [view,setView]=useState<View>({messages:[],pending:[],status:'ready'}),[text,setText]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[status,setStatus]=useState('Ready');
+  const [streamed,setStreamed]=useState('');
   const [preview,setPreview]=useState<{url:string,type:string,name:string}|null>(null);const tail=useRef<HTMLDivElement>(null);
-  useEffect(()=>{tail.current?.scrollIntoView({behavior:'smooth'});},[view,status]);
+  useEffect(()=>{tail.current?.scrollIntoView({behavior:'smooth'});},[view,status,streamed]);
   useEffect(()=>()=>{if(preview)URL.revokeObjectURL(preview.url);},[preview]);
   async function api(path:string,method='GET',body?:unknown){
     const response=await fetch('/chat'+path,{method,headers:{authorization:`Bearer ${token}`,...(body instanceof FormData?{}:{'content-type':'application/json'})},body:body===undefined?undefined:body instanceof FormData?body:JSON.stringify(body)});
     const data=await response.json();if(!response.ok)throw new Error(data.error||'Request failed');return data;
+  }
+  // Reads the SSE stream: status events become readable progress, token events build the answer live.
+  // The final result event is the persisted view; a dropped stream tells the user to reload the saved state.
+  async function stream(path:string,body:unknown):Promise<View>{
+    setStreamed('');
+    const response=await fetch('/chat'+path,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json',accept:'text/event-stream'},body:JSON.stringify(body)});
+    if(!response.ok){const data=await response.json().catch(()=>({}));throw new Error(data.error||'Request failed');}
+    if(!response.headers.get('content-type')?.includes('text/event-stream'))return response.json();
+    const reader=response.body!.getReader(),decoder=new TextDecoder();let buffer='',result:View|undefined;
+    try{
+      for(;;){const chunk=await reader.read();if(chunk.done)break;buffer+=decoder.decode(chunk.value,{stream:true});
+        let boundary:number;while((boundary=buffer.indexOf('\n\n'))>=0){const event=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);
+          const type=event.match(/^event: (.+)$/m)?.[1],data=event.match(/^data: (.+)$/m)?.[1];if(!data)continue;const value=JSON.parse(data);
+          if(type==='token')setStreamed(old=>old+value.text);
+          else if(type==='status')setStatus(progressLabel(value));
+          else if(type==='error')throw new Error(value.error||'Execution failed; reload conversation state');
+          else if(type==='result')result=value;
+        }
+      }
+    }finally{setStreamed('');}
+    if(!result)throw new Error('Connection interrupted. Reload the conversation to see its saved state.');
+    return result;
   }
   async function showSource(documentId:string){
     try{const response=await fetch(`/chat/documents/${documentId}/source`,{headers:{authorization:`Bearer ${token}`}});
@@ -24,12 +54,12 @@ function App(){
   async function openConversation(id:string){if(busy)return;setError('');try{setView(await api(`/conversations/${id}/messages`));setActive(id);}catch(e){setError((e as Error).message);}}
   async function message(value:string,conversation?:string){
     setError('');setBusy(true);setStatus('Reading records…');
-    try{const id=conversation||active||await createConversation();const result=await api('/messages','POST',{conversationId:id,requestId:crypto.randomUUID(),text:value});setView(result);setText('');setStatus(result.pending.length?'Your review is needed':'Ready');}
+    try{const id=conversation||active||await createConversation();const result=await stream('/messages',{conversationId:id,requestId:crypto.randomUUID(),text:value});setView(result);setText('');setStatus(result.pending.length?'Your review is needed':'Ready');}
     catch(e){setError((e as Error).message);setStatus('Please check the conversation and retry');}finally{setBusy(false);}
   }
   async function approve(proposal:Proposal,approved:boolean,args:Record<string,any>){
     setBusy(true);setError('');setStatus(approved?'Saving your reviewed record…':'Rejecting change…');
-    try{const result=await api(`/approvals/${active}`,'POST',{requestId:crypto.randomUUID(),callId:proposal.callId,interruptId:proposal.interruptId,approved,...(approved?{args}:{} )});setView(result);setStatus(result.pending.length?'Your review is needed':'Ready');}
+    try{const result=await stream(`/approvals/${active}`,{requestId:crypto.randomUUID(),callId:proposal.callId,interruptId:proposal.interruptId,approved,...(approved?{args}:{} )});setView(result);setStatus(result.pending.length?'Your review is needed':'Ready');}
     catch(e){setError((e as Error).message);}finally{setBusy(false);}
   }
   async function upload(file:File){
@@ -46,6 +76,7 @@ function App(){
   <section className="main"><header><div><span className="eyebrow">MEDICAL RECORDS</span><h2>Your records, connected.</h2></div><span className="badge"><span className="dot"/> Review before saving</span></header><div className="chat">
   {view.messages.length===0&&<section className="welcome"><div className="welcomeicon">✳</div><span className="eyebrow">LESS SEARCHING. MORE CLARITY.</span><h1>Make sense of<br/>your medical records.</h1><p>Upload a prescription or ask a question about your saved documents. Every change is yours to review.</p><div className="suggestions">{['Find my recent prescriptions','Compare my last two prescriptions','Summarize my documented history'].map((q,i)=><button key={q} disabled={busy} onClick={()=>message(q)}><span>{['⌕','⇄','≡'][i]}</span>{q}<b>↗</b></button>)}</div></section>}
   {view.messages.map((m,i)=><article className={'message '+m.role} key={m.id||i}><span className="messageavatar">{m.role==='user'?'You':'✳'}</span><div><small>{m.role==='user'?'YOU':'MEDICAL RECORDS AGENT'}</small><p>{m.content}</p></div></article>)}
+  {busy&&streamed&&<article className="message assistant" aria-live="polite"><span className="messageavatar">✳</span><div><small>MEDICAL RECORDS AGENT</small><p>{streamed}</p></div></article>}
   {preview&&<details className="preview"><summary>Source document · {preview.name}</summary>{preview.type==='application/pdf'?<iframe title="Prescription source" src={preview.url}/>:<img alt="Uploaded prescription source" src={preview.url}/>}</details>}
   {!!view.sources?.length&&<div className="sources">{view.sources.map(source=><button key={source} onClick={()=>showSource(source)}>↗ Open source {source.slice(0,8)}</button>)}</div>}
   {view.pending.map(p=><Approval key={p.callId} proposal={p} busy={busy} onDecide={approve}/>)}

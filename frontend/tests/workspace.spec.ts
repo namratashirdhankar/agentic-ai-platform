@@ -24,3 +24,29 @@ test('mobile connection screen has no horizontal overflow',async({page})=>{
   await page.setViewportSize({width:390,height:844});await page.goto('/');await expect(page.getByLabel('Your access token')).toBeVisible();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });
+
+async function openWorkspaceWithStream(page:import('@playwright/test').Page,body:string){
+  await page.route('**/chat/**',async route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname==='/chat/conversations')return route.fulfill({json:route.request().method()==='POST'?{id:'conversation-2',created_at:new Date().toISOString()}:[]});
+    if(url.pathname==='/chat/messages'){expect(route.request().headers()['accept']).toBe('text/event-stream');return route.fulfill({contentType:'text/event-stream',body});}
+    throw new Error('Unexpected request '+url.pathname);
+  });
+  await page.goto('/');await page.getByLabel('Your access token').fill('synthetic-access-token');await page.getByRole('button',{name:/Open workspace/}).click();
+  await page.getByLabel('Message',{exact:true}).fill('Search my records');await page.getByRole('button',{name:'Send message',exact:true}).click();
+}
+
+test('chat consumes streamed progress, tokens and the final result',async({page})=>{
+  await openWorkspaceWithStream(page,'event: status\ndata: {"status":"running"}\n\nevent: status\ndata: {"node":"execute","tool":"search_prescriptions"}\n\n'
+    +'event: token\ndata: {"text":"Documented "}\n\nevent: token\ndata: {"text":"answer"}\n\n'
+    +'event: result\ndata: {"messages":[{"role":"user","content":"Search my records"},{"role":"assistant","content":"Documented answer"}],"pending":[],"status":"completed"}\n\n');
+  await expect(page.getByText('Documented answer',{exact:true})).toHaveCount(1);
+  await expect(page.locator('.status')).toHaveText('Ready');
+});
+
+test('a streamed error or a dropped stream tells the user to reload the saved conversation',async({page})=>{
+  await openWorkspaceWithStream(page,'event: status\ndata: {"node":"agent"}\n\nevent: token\ndata: {"text":"Partial"}\n\n');
+  await expect(page.getByRole('alert')).toContainText('Connection interrupted');
+  await expect(page.getByRole('button',{name:'Reload conversation'})).toBeVisible();
+  await expect(page.getByText('Partial',{exact:true})).toHaveCount(0);
+});
