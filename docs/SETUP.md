@@ -27,6 +27,10 @@ Selection: when `LLM_PROVIDER` is `gateway`, `openrouter` or `openai`, that prov
 
 OpenRouter model ids are provider-prefixed, for example `openai/gpt-4o-mini` or `anthropic/claude-haiku-4-5`.
 
+`npm run dev` and `npm start` load `.env` from the repository root automatically. Variables already set in your shell take precedence over `.env`. Docker Compose reads the same file.
+
+OpenRouter keys can carry a per-key credit limit. A key with a $0 limit returns `403 Key limit exceeded` for paid models; raise the limit at https://openrouter.ai/settings/keys or use a `:free` model id.
+
 Never commit `.env`. Keys are never logged.
 
 ## 2. Start PostgreSQL
