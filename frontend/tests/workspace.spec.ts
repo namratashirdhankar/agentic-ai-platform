@@ -8,7 +8,7 @@ test('user reviews a prescription and sends corrected fields only after approvin
     if(url.pathname==='/chat/messages')return route.fulfill({json:{messages:[{role:'user',content:'Save my record'}],pending:[{callId:'proposal-1',tool:'create_prescription',args:{documentId:'source-1',doctorName:'Dr Synthetic',prescriptionDate:'2026-12-01',medicines:[{name:'Example',dosage:null,frequency:null,duration:null,instructions:null}],verificationStatus:'pending'}}],status:'awaiting_approval'}});
     if(url.pathname==='/chat/approvals/conversation-1'){
       const body=request.postDataJSON();expect(body.approved).toBe(true);expect(body.args.medicines[0].dosage).toBe('Corrected from source');expect(body.args.verificationStatus).toBe('verified');saves++;
-      return route.fulfill({json:{messages:[{role:'assistant',content:'Saved prescription with source source-1'}],pending:[],status:'completed'}});
+      return route.fulfill({json:{messages:[{role:'assistant',content:'Saved prescription with source source-1'}],pending:[],sources:['11111111-1111-4111-8111-111111111111'],status:'completed'}});
     }
     throw new Error('Unexpected request '+url.pathname);
   });
@@ -18,6 +18,7 @@ test('user reviews a prescription and sends corrected fields only after approvin
   await expect(page.getByRole('heading',{name:'Review the proposed record'})).toBeVisible();expect(saves).toBe(0);
   await page.getByLabel('Medicine 1 dosage',{exact:true}).fill('Corrected from source');await page.getByRole('button',{name:/Verify and save/}).click();
   await expect(page.getByText('Saved prescription with source source-1')).toBeVisible();expect(saves).toBe(1);
+  await expect(page.getByRole('button',{name:'↗ Open source 11111111'})).toBeVisible();
 });
 test('mobile connection screen has no horizontal overflow',async({page})=>{
   await page.setViewportSize({width:390,height:844});await page.goto('/');await expect(page.getByLabel('Your access token')).toBeVisible();
