@@ -85,7 +85,20 @@ EXPENSEPILOT_PATH=/path/to/expense-tracker \
 
 Without `EXPENSEPILOT_PATH` this test is skipped.
 
-## 5. Execution metrics
+## 5. Streaming
+
+`POST /chat/messages` and `POST /chat/approvals/:id` return JSON by default. With `Accept: text/event-stream` they stream Server-Sent Events instead:
+
+| Event | Data |
+| --- | --- |
+| `status` | `{"status":"running"}` first, then `{"node":"agent"}`, `{"node":"review"}` or `{"node":"execute","tool":"<tool name>"}` per step |
+| `token` | `{"text":"..."}`: a piece of the answer as the model writes it |
+| `result` | The final conversation view, identical to the JSON response and saved for retries |
+| `error` | `{"error":"..."}` if execution failed after streaming started |
+
+Tool results and tool-call arguments are never streamed. If the stream drops before `result`, reload the conversation: the saved state is authoritative. The chat UI uses this stream.
+
+## 6. Execution metrics
 
 Every chat and approval request records a metadata-only row in `agent_run_metrics`: request ID, agent, status, duration, model calls, tool calls, tool errors and token counts. Messages, tool arguments, owners and credentials are never stored or reported. The same fields are returned as `stats` in each conversation view.
 
@@ -93,7 +106,7 @@ Runs are capped at 12 model steps, 20 tool calls per message and 8 tool calls pe
 
 To also send these metrics to LangSmith, set `LANGSMITH_METADATA_TRACING=true` and `LANGSMITH_API_KEY` (optional `LANGSMITH_PROJECT`). Raw LangChain tracing stays disabled, and a reporting failure never fails the user's request.
 
-## 6. Verify
+## 7. Verify
 
 ```bash
 npm run typecheck
