@@ -14,7 +14,9 @@
     "db:generate": "drizzle-kit generate",
     "ui": "vite frontend --config frontend/vite.config.ts",
     "build:ui": "vite build frontend --config frontend/vite.config.ts",
-    "test:ui": "playwright test"
+    "test:ui": "playwright test",
+    "smoke": "node --import tsx scripts/smoke.ts",
+    "stack": "bash scripts/stack.sh"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

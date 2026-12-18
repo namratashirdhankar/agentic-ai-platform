@@ -7,6 +7,48 @@ The agent platform runs a LangGraph agent API backed by PostgreSQL. Two domains 
 
 Every write (create, update, delete) pauses for human approval. Model calls go through **LLM Gateway** (default), **OpenRouter**, direct OpenAI or **Google Gemini**.
 
+## Run the full stack with Docker
+
+One command starts the document platform and this agent platform together, so you can upload a prescription, chat with the medical agent and approve saves in the browser.
+
+1. Install Docker Desktop for Mac (https://www.docker.com/products/docker-desktop/ or `brew install --cask docker`), open it once and wait until it reports that the engine is running.
+2. Clone the document platform next to this repository (`../ai-document-intelligence-platform`), or set `DOCUMENT_PLATFORM_PATH=/path/to/it`.
+3. Make sure `.env` has a model key (see [Configure the model](#1-configure-the-model)). For OpenRouter with a $0 credit limit, use a `:free` model (see Troubleshooting).
+4. Start everything:
+
+   ```bash
+   scripts/stack.sh up
+   ```
+
+   The first run builds all images and takes several minutes. The script creates a random access token once (`.stack/token`, gitignored, mode 600), sets `API_TOKENS` in `.env` to include it (every other line of `.env` stays as it was), and writes the Compose overrides `.stack/agent.env` and `.stack/document-platform.env`. Both stacks get the same token mapped to the owner `local-user`, because the agent forwards your token to the document API. Your model settings (`OPENROUTER_*`, plus `OPENAI_*`, `GEMINI_*`, `EMBEDDING_*` when set) are passed to the document platform unless its own `.env` sets them. Key values are never printed. It is safe to run again; the token stays the same.
+5. Open the medical agent UI at http://127.0.0.1:8081 and paste the access token it printed (`scripts/stack.sh token` shows it again). The document platform UI is at http://127.0.0.1:8080.
+6. Check the whole path end to end:
+
+   ```bash
+   scripts/stack.sh smoke     # or: npm run smoke
+   ```
+
+   It checks both APIs and the UI, uploads a synthetic prescription image (`scripts/fixtures/synthetic-prescription.png`, no real patient data) through the agent, waits for processing, asks the agent to save it, approves the proposal, verifies the stored record and asks a search question. It prints a PASS/WARN/FAIL table. It exits 1 when the infrastructure is broken. When only the model provider fails (quota used up, rate limit, rejected key), it exits 0 and reports `infrastructure OK, model quota exhausted` (or `model provider unavailable`); set `SMOKE_STRICT_MODEL=1` to make that a failure.
+
+Other commands: `scripts/stack.sh status`, `scripts/stack.sh logs [api|worker|ocr-service|llm-service|doc:api|agent:frontend|...] [-f]`, `scripts/stack.sh down` (add `--volumes` to also delete both databases and uploaded files).
+
+### Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `docker was not found` or `the Docker engine is not running` | Install or start Docker Desktop, then rerun `scripts/stack.sh up`. |
+| `port 3001 is in use by node` (or 3000, 8080, 8081, 5433) | Stop the local process (for example `npm run dev`) and rerun. |
+| Smoke: `Token accepted` FAIL with HTTP 401 | The stacks have different `API_TOKENS`. Rerun `scripts/stack.sh up`; it resyncs both. |
+| Smoke: `Upload via agent proxy` FAIL with HTTP 502 | The agent container cannot reach the document API. `scripts/stack.sh status`, then `scripts/stack.sh logs doc:api`. |
+| Smoke: `Document processing` failed or timed out | `scripts/stack.sh logs worker` and `scripts/stack.sh logs ocr-service`. |
+| `up` warns that `OPENROUTER_MODEL` is a paid model, or chat fails with `rejected the API key or its credit limit` | The key has a $0 credit limit, so only `:free` models work. Raise the limit at https://openrouter.ai/settings/keys, or set a free tool-calling model in `.env`, for example `OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free` (also `nvidia/nemotron-3.5-super-vl:free`, `nvidia/nemotron-3.5-lightning:free`), then rerun `scripts/stack.sh up`. |
+| Chat fails with `usage limit for this key is used up` (HTTP 503), or smoke says `model quota exhausted` | OpenRouter's free models have a per-day request quota per key. Wait for the daily reset, add credits (which also raises the free quota), or switch `OPENROUTER_MODEL` to another `:free` model. |
+| Smoke: model step `HTTP 500 internal error` | API builds without the model-error mapping report provider failures as 500. `scripts/stack.sh logs api` shows the cause. |
+
+`scripts/stack.sh up` only warns about a paid OpenRouter model; it never changes `OPENROUTER_MODEL` for you. After editing `.env`, rerun `scripts/stack.sh up` so the containers pick up the change.
+
+The document platform's own extraction model is set by its `AI_PROVIDER`. `stack.sh` maps `LLM_PROVIDER=openai` or `gemini` to it, and `openrouter` only when that checkout supports OpenRouter; otherwise it uses `auto` (local extraction unless that platform has its own Gemini or OpenAI key). Set `DOC_AI_PROVIDER` to override.
+
 ## 1. Configure the model
 
 The API fails fast at startup when no model key is set.
@@ -118,6 +160,7 @@ Some tests need an external checkout or database and are skipped without them:
 | Test | Needs | Covers |
 | --- | --- | --- |
 | `document-platform.test.ts` | `DOCUMENT_PLATFORM_PATH`: a checkout of ai-document-intelligence-platform with `npm ci` run | Medical agent against the real document API and worker: upload, extract, approval, save, index, hybrid search, source download |
+| `smoke.test.ts` | `DOCUMENT_PLATFORM_PATH` | `scripts/smoke.ts` and `scripts/stack.sh smoke` against the real document API and worker plus the agent API: all checks pass, a model quota failure (500 or 503) is a warning with exit 0, a token mismatch or a down service exits 1 |
 | `expensepilot-cross-service.test.ts` | `EXPENSEPILOT_PATH`: a checkout of expense-tracker with `npm ci` run | ExpensePilot session, approval and owned transaction APIs |
 | `checkpoint-postgres.test.ts` | `TEST_DATABASE_URL` | Pending approvals survive a restart |
 
