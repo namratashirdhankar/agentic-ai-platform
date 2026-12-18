@@ -15,7 +15,7 @@ export const State = Annotation.Root({
   toolErrors:Annotation<number>({reducer:(_a,b)=>b,default:()=>0}),
   inputTokens:Annotation<number>({reducer:(_a,b)=>b,default:()=>0}),
   outputTokens:Annotation<number>({reducer:(_a,b)=>b,default:()=>0}),
-  approval:Annotation<{approved:boolean,args?:Record<string,unknown>}|null>({reducer:(_a,b)=>b,default:()=>null}),
+  approval:Annotation<{approved:boolean,args?:Record<string,unknown>,invalid?:string}|null>({reducer:(_a,b)=>b,default:()=>null}),
   // Operation IDs of writes whose outcome is unknown, keyed by tool and arguments, so a re-proposal replays the same operation.
   unknownOps:Annotation<Record<string,string>>({reducer:(a,b)=>({...a,...b}),default:()=>({})}),
 });
@@ -47,6 +47,13 @@ export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySav
     })
     .addNode('review',async s=>{
       const call=s.calls[s.cursor];
+      // A proposal that its own tool would reject never reaches the reviewer; the model gets the reasons and can fix it.
+      const schema=(registry.get(call.name) as {schema?:{safeParse?:(v:unknown)=>{success:boolean,error?:{issues:{path:PropertyKey[],message:string}[]}}}}|undefined)?.schema;
+      const checked=schema?.safeParse?.(call.args);
+      if(checked && !checked.success){
+        const invalid=(checked.error?.issues||[]).map(i=>(i.path.map(String).join('.')||'input')+': '+i.message).join('; ');
+        return {approval:{approved:false,invalid}};
+      }
       // Pause before any side effect. Resume is accepted only by the authenticated API.
       const decision=interrupt({callId:call.id,tool:call.name,args:call.args});
       if(!decision || typeof decision.approved!=='boolean') throw new Error('Explicit approval decision required');
@@ -55,7 +62,8 @@ export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySav
     .addNode('execute',async(s,config)=>{
       const call=s.calls[s.cursor],tool=registry.get(call.name);
       let content:string,unknownOps:Record<string,string>={},failed=false;
-      if(writes.has(call.name) && s.approval?.approved!==true) content=JSON.stringify({status:'rejected',message:'User rejected this change. Do not retry without a new user request.'});
+      if(s.approval?.invalid){failed=true;content=JSON.stringify({error:'invalid_proposal',message:'Not shown to the user. Fix these fields and propose again: '+s.approval.invalid});}
+      else if(writes.has(call.name) && s.approval?.approved!==true) content=JSON.stringify({status:'rejected',message:'User rejected this change. Do not retry without a new user request.'});
       else if(s.toolCalls>=maxToolCalls) content=JSON.stringify({error:'tool_budget_exhausted',message:'Tool budget for this request is used up. Do not claim this operation ran.'});
       else if(!tool) content=JSON.stringify({error:'unsupported_tool'});
       else {

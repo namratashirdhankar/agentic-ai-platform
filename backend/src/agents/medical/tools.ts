@@ -2,7 +2,10 @@ import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
 import { DocumentClient } from '../../platform/client.js';
 const id = z.string().uuid();
-const nullable = z.string().trim().min(1).max(2000).nullable().optional();
+// Models often write "None" or "N/A" for a missing field. That text would be saved as data, so it is rejected
+// and the model must send null. A refine keeps the JSON schema the model sees unchanged; a transform would not.
+const placeholder = /^(none|null|n\/a|na|nil|not (specified|mentioned|available|recorded)|-+)$/i;
+const nullable = z.string().trim().min(1).max(2000).refine(value => !placeholder.test(value), { message: 'Use null for a missing value, not a placeholder such as "None"' }).nullable().optional();
 export const medicine = z.object({ name:z.string().trim().min(1).max(2000),dosage:nullable,frequency:nullable,duration:nullable,instructions:nullable }).strict();
 export const prescription = z.object({ documentId:id,prescriptionDate:z.string().date().nullable().optional(),doctorName:nullable,diagnosis:nullable,notes:nullable,
   medicines:z.array(medicine).min(1).max(100),verificationStatus:z.enum(['pending','verified','rejected']).optional() }).strict();

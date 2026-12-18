@@ -13,6 +13,21 @@ import type { Telemetry } from './telemetry.js';
 type Graph=ReturnType<typeof buildAgent>;
 const id=z.string().uuid();
 export type GraphFactory=(token:string,agent:string)=>Graph;
+// Errors from the model provider (rate limits, quota, bad key, unknown model) carry an HTTP status from the provider's client.
+// They are reported as actionable 502/503 responses instead of a bare 500. The provider's message is never echoed.
+export function modelFailure(error:unknown):{status:number,error:string}|null{
+  if(!error||typeof error!=='object'||error instanceof ApiError||error instanceof z.ZodError||'expose' in error)return null;
+  const e=error as {status?:unknown,lc_error_code?:unknown,message?:unknown};
+  const code=typeof e.lc_error_code==='string'?e.lc_error_code:'',status=typeof e.status==='number'?e.status:0;
+  if(!code.startsWith('MODEL_')&&!status)return null;
+  const message=typeof e.message==='string'?e.message:'';
+  if(code==='MODEL_RATE_LIMIT'||status===429)return {status:503,error:/per-day|daily|quota|credits/i.test(message)
+    ?'The AI model provider\'s usage limit for this key is used up. Add credits or try again later.'
+    :'The AI model is busy right now. Try again in a minute.'};
+  if(code==='MODEL_AUTHENTICATION'||status===401||status===403)return {status:502,error:'The AI model provider rejected the API key or its credit limit. Check the provider key and its limit.'};
+  if(code==='MODEL_NOT_FOUND'||status===404)return {status:502,error:'The configured AI model was not found. Check the model name.'};
+  return {status:502,error:'The AI model provider returned an error. Try again shortly.'};
+}
 // One app per agent domain. Each domain has its own authentication, conversations and routes.
 export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='medical',authenticateRequest,telemetry=async()=>{}}:{
   tokens?:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,agentId?:string,authenticateRequest?:express.RequestHandler,telemetry?:Telemetry
@@ -98,7 +113,12 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
       const metric={requestId:body.requestId,agentId,status:result.status,durationMs:Date.now()-started,...result.stats};
       try{await store.recordMetric(metric);await telemetry(metric);}catch{console.warn('Metadata reporting unavailable');}
       if(streaming){res.write('event: result\ndata: '+JSON.stringify(result)+'\n\n');res.end();}else res.json(result);
-    }catch(error){if(res.headersSent){res.write('event: error\ndata: {"error":"Execution failed; reload conversation state"}\n\n');res.end();}else next(error);}
+    }catch(error){
+      const model=modelFailure(error);
+      if(model)console.error(`Model provider error: ${model.status} ${(error as Error).name||'Error'}`);
+      if(res.headersSent){res.write('event: error\ndata: '+JSON.stringify({error:model?.error||'Execution failed; reload conversation state'})+'\n\n');res.end();}
+      else if(model)res.status(model.status).json({error:model.error});else next(error);
+    }
     finally {if(claimed)await store.release(owner,conversation);}
   };
   app.post('/chat/messages',execute);app.post('/chat/approvals/:id',execute);
@@ -122,7 +142,11 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
     if (error instanceof multer.MulterError) {
       res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({error:error.code === 'LIMIT_FILE_SIZE' ? 'File must be 10 MB or smaller' : 'Invalid upload'});return;
     }
-    const status=error instanceof z.ZodError?400:error instanceof ApiError?error.status:500;
+    // Body-parser errors (malformed JSON, oversized body) carry their own client status.
+    const parser=error&&typeof error==='object'&&'expose' in error&&typeof (error as {status?:unknown}).status==='number'?(error as unknown as {status:number}).status:0;
+    if(parser===413){res.status(413).json({error:'request body too large'});return;}
+    const status=error instanceof z.ZodError||parser===400?400:error instanceof ApiError?error.status:500;
+    if(status===500)console.error('Request failed:',(error as Error)?.name||'Error');
     res.status(status).json({error:status===400?'invalid input':status===500?'internal error':(error as Error).message});
   });
   return app;
