@@ -51,6 +51,8 @@ jobs:
         if: env.HAS_EXPENSEPILOT_TOKEN == 'true'
         working-directory: .integration/expense-tracker
       - run: npm run typecheck
+      - name: Lint the stack script
+        run: shellcheck scripts/stack.sh
       - name: Test
         run: |
           if [ "$HAS_EXPENSEPILOT_TOKEN" = "true" ]; then export EXPENSEPILOT_PATH="$GITHUB_WORKSPACE/.integration/expense-tracker"; fi

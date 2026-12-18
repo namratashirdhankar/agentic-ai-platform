@@ -7,3 +7,4 @@ frontend/dist
 dist
 test-results
 playwright-report
+.stack

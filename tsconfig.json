@@ -20,6 +20,7 @@
   },
   "include": [
     "backend/**/*.ts",
+    "scripts/**/*.ts",
     "frontend/**/*.tsx",
     "frontend/**/*.d.ts"
   ]
