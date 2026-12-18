@@ -1,4 +1,5 @@
 import express from 'express';
+import { Readable } from 'node:stream';
 import multer from 'multer';
 import { createHash } from 'node:crypto';
 import { HumanMessage } from '@langchain/core/messages';
@@ -8,12 +9,13 @@ import { authenticate } from './auth.js';
 import { DocumentClient, ApiError } from './client.js';
 import { ConversationStore } from './store.js';
 import { buildAgent } from './graph.js';
+import type { Telemetry } from './telemetry.js';
 type Graph=ReturnType<typeof buildAgent>;
 const id=z.string().uuid();
 export type GraphFactory=(token:string,agent:string)=>Graph;
 // One app per agent domain. Each domain has its own authentication, conversations and routes.
-export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='medical',authenticateRequest}:{
-  tokens?:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,agentId?:string,authenticateRequest?:express.RequestHandler
+export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='medical',authenticateRequest,telemetry=async()=>{}}:{
+  tokens?:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,agentId?:string,authenticateRequest?:express.RequestHandler,telemetry?:Telemetry
 }) {
   const app=express();app.disable('x-powered-by');app.use(express.json({limit:'64kb'}));
   app.get('/health',(_req,res)=>res.json({status:'ok'}));app.use('/chat',authenticateRequest ?? authenticate(tokens));
@@ -23,7 +25,18 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
     const pending=state.tasks.flatMap(t=>t.interrupts||[]).map(i=>({interruptId:i.id,...i.value as object}));
     const messages=(state.values.messages||[]).filter((m:any)=>['human','ai'].includes(m._getType())).filter((m:any)=>typeof m.content==='string' && m.content)
       .map((m:any)=>({id:m.id,role:m._getType()==='human'?'user':'assistant',content:m.content}));
-    return {messages,pending,status:pending.length?'awaiting_approval':'completed'};
+    // Document IDs found in tool results become openable evidence links in the UI.
+    const sources=new Set<string>();
+    const collect=(value:unknown):void=>{
+      if(!value||typeof value!=='object')return;
+      for(const [key,entry] of Object.entries(value)){
+        if(['documentId','document_id'].includes(key)&&typeof entry==='string'&&id.safeParse(entry).success)sources.add(entry);
+        else if(entry&&typeof entry==='object')collect(entry);
+      }
+    };
+    for(const message of state.values.messages||[])if(message._getType()==='tool'){try{collect(JSON.parse(String(message.content)));}catch{}}
+    const v=state.values,stats={modelCalls:v.steps||0,toolCalls:v.toolCalls||0,toolErrors:v.toolErrors||0,inputTokens:v.inputTokens||0,outputTokens:v.outputTokens||0};
+    return {messages,pending,sources:[...sources],stats,status:pending.length?'awaiting_approval':'completed'};
   };
   app.post('/chat/conversations',async(req,res)=>{
     const body=z.object({agent:z.literal(agentId).default(agentId)}).strict().parse(req.body||{});
@@ -36,7 +49,7 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
     res.json(await view(graphFactory(token,row.agent_id),config(ownerId,conversation)));
   });
   const execute:express.RequestHandler=async(req,res,next)=>{
-    let claimed=false,conversation='',owner='';
+    let claimed=false,conversation='',owner='';const started=Date.now();
     try {
       const approval=req.path.startsWith('/chat/approvals/');
       const body=approval
@@ -63,7 +76,7 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
         input=new Command({resume:{approved:b.approved,args:b.args}});
       }else{
         if(snapshot.pending.length){res.status(409).json({error:'review the pending action first'});return;}
-        input={messages:[new HumanMessage((body as {text:string}).text)],steps:0};
+        input={messages:[new HumanMessage((body as {text:string}).text)],steps:0,toolCalls:0,toolErrors:0,inputTokens:0,outputTokens:0};
       }
       // SSE is opt-in; final state is also persisted and can be read after reconnect.
       const streaming=Boolean(req.get('accept')?.includes('text/event-stream'));
@@ -72,6 +85,9 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
         if(streaming)res.write('event: status\ndata: '+JSON.stringify({node:Object.keys(update)[0]})+'\n\n');
       }
       const result=await view(graph,cfg);await store.save(conversation,body.requestId,fingerprint,result);
+      // Metrics never block or fail the user's request.
+      const metric={requestId:body.requestId,agentId,status:result.status,durationMs:Date.now()-started,...result.stats};
+      try{await store.recordMetric(metric);await telemetry(metric);}catch{console.warn('Metadata reporting unavailable');}
       if(streaming){res.write('event: result\ndata: '+JSON.stringify(result)+'\n\n');res.end();}else res.json(result);
     }catch(error){if(res.headersSent){res.write('event: error\ndata: {"error":"Execution failed; reload conversation state"}\n\n');res.end();}else next(error);}
     finally {if(claimed)await store.release(owner,conversation);}
@@ -83,6 +99,13 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
     if(!req.file || !['application/pdf','image/png','image/jpeg','image/webp'].includes(req.file.mimetype)){res.status(400).json({error:'upload a PDF, PNG, JPEG or WebP file'});return;}
     const form=new FormData();form.append('file',new Blob([new Uint8Array(req.file.buffer)],{type:req.file.mimetype}),req.file.originalname);
     const result=await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents','POST',form);res.status(202).json(result);
+  });
+  app.get('/chat/documents/:id/source',async(req,res)=>{
+    const response=await new DocumentClient(documentApiUrl,res.locals.principal.token).source(id.parse(req.params.id));
+    res.set('Content-Type',response.headers.get('content-type')||'application/octet-stream');
+    res.set('Content-Disposition',response.headers.get('content-disposition')||'attachment');res.set('X-Content-Type-Options','nosniff');
+    if(!response.body){res.status(502).end();return;}
+    const stream=Readable.fromWeb(response.body as any);stream.on('error',()=>res.destroy());stream.pipe(res);
   });
   app.get('/chat/documents/:id',async(req,res)=>res.json(await new DocumentClient(documentApiUrl,res.locals.principal.token).request('documents/'+id.parse(req.params.id))));
   }

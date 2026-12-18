@@ -1,0 +1,75 @@
+name: Platform CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    env:
+      # expense-tracker is private: add a read-only token as EXPENSEPILOT_REPO_TOKEN to run the ExpensePilot cross-service test.
+      HAS_EXPENSEPILOT_TOKEN: ${{ secrets.EXPENSEPILOT_REPO_TOKEN != '' }}
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agent
+          POSTGRES_PASSWORD: agent
+          POSTGRES_DB: agents
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U agent -d agents"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the document platform
+        uses: actions/checkout@v4
+        with:
+          repository: namratashirdhankar/ai-document-intelligence-platform
+          path: .integration/document-platform
+      - name: Check out ExpensePilot
+        if: env.HAS_EXPENSEPILOT_TOKEN == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: namratashirdhankar/expense-tracker
+          token: ${{ secrets.EXPENSEPILOT_REPO_TOKEN }}
+          path: .integration/expense-tracker
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm ci --ignore-scripts
+        working-directory: .integration/document-platform
+      - run: npm ci --ignore-scripts
+        if: env.HAS_EXPENSEPILOT_TOKEN == 'true'
+        working-directory: .integration/expense-tracker
+      - run: npm run typecheck
+      - name: Test
+        run: |
+          if [ "$HAS_EXPENSEPILOT_TOKEN" = "true" ]; then export EXPENSEPILOT_PATH="$GITHUB_WORKSPACE/.integration/expense-tracker"; fi
+          npm test
+        env:
+          TEST_DATABASE_URL: postgresql://agent:agent@localhost:5432/agents
+          DOCUMENT_PLATFORM_PATH: ${{ github.workspace }}/.integration/document-platform
+      - run: npm run build
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build:ui
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:ui
+        env:
+          CI: 'true'

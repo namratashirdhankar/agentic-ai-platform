@@ -5,7 +5,7 @@ The agent platform runs a LangGraph agent API backed by PostgreSQL. Two domains 
 - **Medical** (`/chat/...`): prescription records, document upload proxy and the medical chat UI.
 - **ExpensePilot finance** (`/expensepilot/chat/...`): transactions, categories and spending summaries. Mounted only when `AGENT_SHARED_SECRET` is set. The ExpensePilot Worker proxies `/agent/platform` to it.
 
-Every write (create, update, delete) pauses for human approval. Model calls go through an OpenAI-compatible provider: **LLM Gateway** (default), **OpenRouter** or direct OpenAI.
+Every write (create, update, delete) pauses for human approval. Model calls go through **LLM Gateway** (default), **OpenRouter**, direct OpenAI or **Google Gemini**.
 
 ## 1. Configure the model
 
@@ -22,8 +22,9 @@ Set one provider key in `.env`:
 | LLM Gateway (https://llmgateway.io) | `LLM_GATEWAY_API_KEY` | `LLM_GATEWAY_MODEL` (`gpt-4o-mini`) | `LLM_GATEWAY_BASE_URL` (`https://api.llmgateway.io/v1`) |
 | OpenRouter (https://openrouter.ai) | `OPENROUTER_API_KEY` | `OPENROUTER_MODEL` (`openai/gpt-4o-mini`) | `OPENROUTER_BASE_URL` (`https://openrouter.ai/api/v1`) |
 | OpenAI | `OPENAI_API_KEY` | `OPENAI_MODEL` (`gpt-4o-mini`) | fixed |
+| Google Gemini | `GEMINI_API_KEY` | `GEMINI_MODEL` (`gemini-2.5-flash`) | fixed |
 
-Selection: when `LLM_PROVIDER` is `gateway`, `openrouter` or `openai`, that provider is used and its key is required. When `LLM_PROVIDER` is empty, the first provider with a key wins, in the order gateway, OpenRouter, OpenAI. Any other `LLM_PROVIDER` value fails at startup.
+Selection: when `LLM_PROVIDER` is `gateway`, `openrouter`, `openai` or `gemini`, that provider is used and its key is required. When `LLM_PROVIDER` is empty, the first provider with a key wins, in the order gateway, OpenRouter, OpenAI, Gemini. Any other `LLM_PROVIDER` value fails at startup.
 
 OpenRouter model ids are provider-prefixed, for example `openai/gpt-4o-mini` or `anthropic/claude-haiku-4-5`.
 
@@ -84,15 +85,35 @@ EXPENSEPILOT_PATH=/path/to/expense-tracker \
 
 Without `EXPENSEPILOT_PATH` this test is skipped.
 
-## 5. Verify
+## 5. Execution metrics
+
+Every chat and approval request records a metadata-only row in `agent_run_metrics`: request ID, agent, status, duration, model calls, tool calls, tool errors and token counts. Messages, tool arguments, owners and credentials are never stored or reported. The same fields are returned as `stats` in each conversation view.
+
+Runs are capped at 12 model steps, 20 tool calls per message and 8 tool calls per model turn.
+
+To also send these metrics to LangSmith, set `LANGSMITH_METADATA_TRACING=true` and `LANGSMITH_API_KEY` (optional `LANGSMITH_PROJECT`). Raw LangChain tracing stays disabled, and a reporting failure never fails the user's request.
+
+## 6. Verify
 
 ```bash
 npm run typecheck
 TEST_DATABASE_URL=postgresql://agent:agent@127.0.0.1:5433/agents npm test
 ```
 
-Skipped tests:
+Some tests need an external checkout or database and are skipped without them:
 
-- `expensepilot-cross-service.test.ts` is skipped unless `EXPENSEPILOT_PATH` is set.
+| Test | Needs | Covers |
+| --- | --- | --- |
+| `document-platform.test.ts` | `DOCUMENT_PLATFORM_PATH`: a checkout of ai-document-intelligence-platform with `npm ci` run | Medical agent against the real document API and worker: upload, extract, approval, save, index, hybrid search, source download |
+| `expensepilot-cross-service.test.ts` | `EXPENSEPILOT_PATH`: a checkout of expense-tracker with `npm ci` run | ExpensePilot session, approval and owned transaction APIs |
+| `checkpoint-postgres.test.ts` | `TEST_DATABASE_URL` | Pending approvals survive a restart |
+
+```bash
+DOCUMENT_PLATFORM_PATH=../ai-document-intelligence-platform \
+EXPENSEPILOT_PATH=../expense-tracker \
+TEST_DATABASE_URL=postgresql://agent:agent@127.0.0.1:5433/agents npm test
+```
+
+CI (`.github/workflows/ci.yml`) runs all of them. The ExpensePilot repository is private, so CI checks it out only when the `EXPENSEPILOT_REPO_TOKEN` secret (a read-only token for expense-tracker) is set.
 
 Frontend end-to-end tests run with `npm run build:ui && npm run test:ui` (Playwright).
