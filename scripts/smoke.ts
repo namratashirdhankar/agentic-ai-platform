@@ -1,22 +1,28 @@
 // End-to-end smoke test of a running medical stack (scripts/stack.sh up):
 // health of both APIs and the agent UI, upload of a synthetic prescription through the agent's upload proxy, document processing,
-// a medical chat that proposes a save, approval, verification of the saved record, and a search question.
+// a medical chat that proposes a save, approval, verification of the saved record, a search question, and deletion of the saved record.
+//
+// It runs as its own owner, smoke-test (the token in .stack/smoke-token that scripts/stack.sh up maps in both stacks), so it never
+// writes into your records. The document API has no delete for documents, so the uploaded synthetic document, its search index and
+// the conversation stay under smoke-test.
 //
 // Run: scripts/stack.sh smoke   or   SMOKE_TOKEN=... npm run smoke
-// Settings: SMOKE_TOKEN (or the token in .stack/token), SMOKE_DOCUMENT_URL (http://127.0.0.1:3000), SMOKE_AGENT_URL (http://127.0.0.1:3001),
+// Settings: SMOKE_TOKEN (or the token in .stack/smoke-token), SMOKE_DOCUMENT_URL (http://127.0.0.1:3000), SMOKE_AGENT_URL (http://127.0.0.1:3001),
 // SMOKE_UI_URL (http://127.0.0.1:8081; chat requests go through it, like the browser), SMOKE_DOCUMENT_TIMEOUT_MS (180000),
 // SMOKE_CHAT_TIMEOUT_MS (150000), SMOKE_STRICT_MODEL=1 (treat model provider failures as failures).
 //
-// Exit codes: 0 when the infrastructure works (warnings for model provider problems such as an exhausted free quota), 1 on any
-// infrastructure failure, 2 on bad configuration. The token is never printed.
+// Exit codes: 0 when the infrastructure works, including when the model provider is unavailable (a 502/503/504 whose error names
+// "AI model", such as an exhausted free quota); 1 on any other failure, including a 500; 2 on bad configuration. Every run ends
+// with a RESULT line. The token is never printed.
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 type Result = 'PASS' | 'WARN' | 'FAIL' | 'SKIP';
-// infra: the stack is broken. model: the model provider failed (quota, rate limit, key, model name). behavior: the model answered unexpectedly.
-type Kind = 'infra' | 'model' | 'behavior';
+// infra: the stack is broken. model: the model provider failed (quota, rate limit, key, model name). behavior: the model answered
+// unexpectedly. cleanup: the smoke record could not be deleted (it stays under the smoke-test owner).
+type Kind = 'infra' | 'model' | 'behavior' | 'cleanup';
 type Row = { check: string, result: Result, detail: string, kind?: Kind };
 class CheckFailure extends Error { constructor(message: string, public kind: Kind = 'infra') { super(message); } }
 
@@ -33,9 +39,10 @@ const fixture = new URL('./fixtures/synthetic-prescription.png', import.meta.url
 
 async function loadToken(): Promise<string> {
   if (env.SMOKE_TOKEN?.trim()) return env.SMOKE_TOKEN.trim();
-  const file = fileURLToPath(new URL('../.stack/token', import.meta.url));
+  const file = fileURLToPath(new URL('../.stack/smoke-token', import.meta.url));
   if (existsSync(file)) return (await readFile(file, 'utf8')).trim();
-  throw new CheckFailure('No token. Run scripts/stack.sh up first, or set SMOKE_TOKEN to a token from API_TOKENS.');
+  throw new CheckFailure('No smoke test token (.stack/smoke-token). Run scripts/stack.sh up first, or set SMOKE_TOKEN to a token from API_TOKENS '
+    + '(use a token of its own: the smoke test saves and deletes a record as that owner).');
 }
 
 const rows: Row[] = [];
@@ -56,24 +63,28 @@ async function http(url: string, init: RequestInit & { timeout?: number } = {}) 
   }
 }
 
-// Chat responses: 502/503 with an "AI model" message are model provider failures (quota, rate limit, bad key, unknown model).
-// API builds without that mapping report the same failures as 500 "internal error"; by the time chat runs, health, auth, upload,
-// processing and conversation storage have already passed, so a 500 here is reported as a probable model failure.
-function chatError(step: string, status: number, body: any): CheckFailure {
-  const message = typeof body?.error === 'string' ? body.error : typeof body === 'string' ? short(body, 80) : '';
-  if ((status === 502 || status === 503) && /model|provider/i.test(message)) {
-    if (status === 503 || /usage limit|per-day|daily|quota|credit|rate|busy/i.test(message)) modelQuota = true;
-    return new CheckFailure(`HTTP ${status}: ${message}`, 'model');
+// Chat responses: the agent API reports model provider failures (quota, rate limit, rejected key, unknown model, timeout,
+// unreachable provider) as 502, 503 or 504 with an error naming "AI model". Only those are model warnings. Anything else,
+// including a 500 "internal error", is a bug in the stack and fails the run.
+export function chatError(step: string, status: number, body: unknown): CheckFailure {
+  const error = (body as { error?: unknown } | null)?.error;
+  const message = typeof error === 'string' ? error : typeof body === 'string' ? short(body, 80) : '';
+  if ((status === 502 || status === 503 || status === 504) && typeof error === 'string' && /\bAI model\b/.test(error)) {
+    if (/usage limit|busy/i.test(error)) modelQuota = true;
+    return new CheckFailure(`HTTP ${status}: ${short(error, 160)}`, 'model');
   }
-  if (status === 500) return new CheckFailure('HTTP 500 internal error. Most likely the model provider failed (usage limit, key or model name); '
-    + 'check: scripts/stack.sh logs api', 'model');
   if (status === 401) return new CheckFailure(`${step}: HTTP 401, the token is not accepted. Run scripts/stack.sh up to resync API_TOKENS.`);
-  return new CheckFailure(`${step}: HTTP ${status}${message ? ': ' + message : ''}`);
+  return new CheckFailure(`${step}: HTTP ${status}${message ? ': ' + message : ''}${status >= 500 ? '. This is not a model provider failure; check: scripts/stack.sh logs api' : ''}`);
 }
+
+type Prescription = { id: string, version: number, document_id?: string, documentId?: string };
 
 export async function main(): Promise<number> {
   let token: string;
-  try { token = await loadToken(); } catch (error) { console.error('error: ' + (error as Error).message); return 2; }
+  try { token = await loadToken(); } catch (error) {
+    console.log(`RESULT: FAIL (the smoke test did not run: ${(error as Error).message})`);
+    return 2;
+  }
   const auth = { authorization: `Bearer ${token}` };
   const json = { ...auth, 'content-type': 'application/json' };
   let modelProblem = '';
@@ -85,7 +96,7 @@ export async function main(): Promise<number> {
     catch (error) {
       const failure = error instanceof CheckFailure ? error : new CheckFailure((error as Error).message);
       if (failure.kind === 'model') modelProblem ||= failure.message;
-      const result: Result = failure.kind === 'infra' || strictModel ? 'FAIL' : 'WARN';
+      const result: Result = failure.kind === 'infra' || (strictModel && failure.kind !== 'cleanup') ? 'FAIL' : 'WARN';
       rows.push({ check: name, result, detail: short(failure.message, 220), kind: failure.kind });
       return false;
     }
@@ -170,15 +181,27 @@ export async function main(): Promise<number> {
     throw new CheckFailure(pendingTool ? `the model proposed ${pendingTool} instead of create_prescription` : `the model answered without proposing a save: ${lastAnswer(answerView!)}`, 'behavior');
   }, true);
 
+  // The saved record for this document, looked up page by page (the API has no document filter; the smoke owner has few records).
+  const findPrescription = async (id: string): Promise<Prescription | undefined> => {
+    for (let offset = 0, page = 0; page < 100; page++) {
+      const r = await http(`${documentUrl}/api/v1/prescriptions?limit=100&offset=${offset}`, { headers: auth });
+      if (r.status !== 200) throw new CheckFailure(`document API GET /api/v1/prescriptions returned HTTP ${r.status}`);
+      const records: Prescription[] = Array.isArray(r.body?.records) ? r.body.records : [];
+      const found = records.find(row => (row.document_id ?? row.documentId) === id);
+      if (found || !r.body?.hasMore || !records.length) return found;
+      offset += records.length;
+    }
+    return undefined;
+  };
+
+  let savedRecord: Prescription | undefined;
   if (proposal) await check('Approve and save', async () => {
     const pending = proposal!.pending[0];
     const saved = await send('approval', '/chat/approvals/' + conversationId,
       { requestId: randomUUID(), callId: pending.callId, interruptId: pending.interruptId, approved: true, args: pending.args });
-    const r = await http(`${documentUrl}/api/v1/prescriptions?limit=100`, { headers: auth });
-    if (r.status !== 200) throw new CheckFailure(`document API GET /api/v1/prescriptions returned HTTP ${r.status}`);
-    const records: Record<string, unknown>[] = r.body?.records || [];
-    const record = records.find(row => (row.document_id ?? row.documentId) === documentId);
+    const record = await findPrescription(documentId);
     if (!record) throw new CheckFailure(`approval returned ${saved.status}, but no prescription for this document is stored in the document platform. Agent said: ${lastAnswer(saved) || '(nothing)'}`);
+    savedRecord = record;
     return `saved prescription ${record.id}; agent: ${saved.status === 'completed' ? lastAnswer(saved) || '(no text)' : saved.status}`;
   }, true);
   else if (conversationId && processed && !modelProblem) rows.push({ check: 'Approve and save', result: 'SKIP', detail: 'nothing to approve' });
@@ -191,11 +214,22 @@ export async function main(): Promise<number> {
     return text;
   }, true);
 
+  // Delete the record this run saved, directly in the document API as the smoke owner (deletes through the agent need approval).
+  if (savedRecord) await check('Delete smoke record', async () => {
+    const current = await http(`${documentUrl}/api/v1/prescriptions/${savedRecord!.id}`, { headers: auth });
+    if (current.status !== 200 || !Number.isSafeInteger(current.body?.version)) throw new CheckFailure(`GET /api/v1/prescriptions/${savedRecord!.id} returned HTTP ${current.status}`, 'cleanup');
+    const r = await http(`${documentUrl}/api/v1/prescriptions/${savedRecord!.id}`, { method: 'DELETE', headers: json, body: JSON.stringify({ version: current.body.version, confirm: true }) });
+    if (r.status !== 204) throw new CheckFailure(`DELETE /api/v1/prescriptions/${savedRecord!.id} returned HTTP ${r.status}; the record stays under the smoke-test owner`, 'cleanup');
+    return `deleted prescription ${savedRecord!.id}`;
+  });
+
   // Report.
   const width = Math.max(...rows.map(row => row.check.length));
   console.log('\nMedical stack smoke test');
   console.log(`  document API ${documentUrl}   agent API ${agentUrl}   agent UI ${uiUrl}\n`);
   for (const row of rows) console.log(`  ${row.result.padEnd(4)}  ${row.check.padEnd(width)}  ${row.detail}`);
+  console.log('\n  Test data: everything runs as the owner of the smoke token (smoke-test with scripts/stack.sh), never as you. The saved prescription is');
+  console.log('  deleted at the end; the uploaded synthetic document, its search index and the conversation stay under that owner (no delete API).');
   const failed = rows.filter(row => row.result === 'FAIL');
   console.log('');
   if (failed.length) {
@@ -208,9 +242,20 @@ export async function main(): Promise<number> {
     console.log('  OPENROUTER_MODEL to another :free model in .env, then run scripts/stack.sh up and scripts/stack.sh smoke again.');
     return 0;
   }
-  if (rows.some(row => row.result === 'WARN')) { console.log('RESULT: PASS WITH WARNINGS (the model behaved unexpectedly; infrastructure OK).'); return 0; }
+  if (rows.some(row => row.result === 'WARN')) { console.log('RESULT: PASS WITH WARNINGS (infrastructure OK; see the WARN rows above).'); return 0; }
   console.log('RESULT: PASS (all checks passed).');
   return 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) process.exitCode = await main();
+// Compare real paths: node reports this module's real path, while argv[1] keeps symlinks (macOS /tmp and /var are symlinks).
+function isMain(): boolean {
+  try { return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+
+if (isMain()) {
+  try { process.exitCode = await main(); }
+  catch (error) {
+    console.log(`\nRESULT: FAIL (the smoke test stopped: ${(error as Error).message})`);
+    process.exitCode = 1;
+  }
+}

@@ -1,33 +1,95 @@
 // Prepares configuration for scripts/stack.sh. Plain Node (no dependencies) so it runs before `npm install`.
 //
-// - Creates the shared access token once (STACK_DIR/token, mode 600).
-// - Sets API_TOKENS in the agent .env to a map that contains the token. Every other byte of .env is preserved;
-//   other tokens already in API_TOKENS are kept.
+// - Creates two access tokens once (mode 600): STACK_DIR/token for you (owner local-user) and STACK_DIR/smoke-token for
+//   scripts/smoke.ts (owner smoke-test), so smoke runs never write into your records.
+// - Merges your token into API_TOKENS in the agent .env. Every other byte of .env is preserved, other tokens are kept, a
+//   symlinked .env is edited through the link, and a timestamped backup is written to STACK_DIR first. A value that cannot be
+//   read the way Docker Compose reads it is never rewritten: the run stops and says how to fix it.
 // - Writes STACK_DIR/agent.env and STACK_DIR/document-platform.env, the Compose --env-file overrides for each stack.
 //
-// Secret values are never printed: messages name variables only.
+// Secret values are never printed: messages name variables (and owner IDs) only.
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const OWNER = process.env.STACK_OWNER || 'local-user';
+export const SMOKE_OWNER = 'smoke-test';
 const MIN_TOKEN = 32;
 
-// Minimal dotenv reader matching what Compose and `node --env-file` accept for simple files: KEY=value, optional
-// `export `, single/double quotes, and ` #` comments after unquoted values. Later assignments win.
+// Reads an env file the way Docker Compose does: `KEY=value` with optional `export `; single quotes are literal; double quotes
+// take backslash escapes (\" \\ \n \r) and may span lines; unquoted values end at ` #` (a comment) and are trimmed.
+// Returns every assignment in order with the lines it spans. `dollar` marks values Compose would interpolate.
+export function parseEnvEntries(text) {
+  const lines = text.split('\n');
+  const entries = [];
+  for (let i = 0; i < lines.length; i++) {
+    const start = i;
+    const line = lines[i].replace(/\r$/, '');
+    if (/^\s*(#|$)/.test(line)) continue;
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const [, key, rest] = match;
+    const entry = { key, value: '', quote: '', error: '', dollar: false, start, end: start };
+    const quote = rest[0];
+    if (quote === "'" || quote === '"') {
+      entry.quote = quote;
+      let body = rest.slice(1), raw = '', close = -1;
+      for (;;) {
+        close = closingQuote(body, quote);
+        if (close >= 0) { raw += body.slice(0, close); break; }
+        if (i + 1 >= lines.length) break;
+        raw += body + '\n'; i++; body = lines[i].replace(/\r$/, '');
+      }
+      entry.end = i;
+      if (close < 0) entry.error = 'has an opening quote without a closing one';
+      else if (body.slice(close + 1).trim() && !/^\s*#/.test(body.slice(close + 1))) entry.error = 'has text after the closing quote';
+      if (quote === '"') {
+        entry.dollar = /(^|[^\\])\$/.test(raw);
+        entry.value = raw.replace(/\\([\s\S])/g, (_, c) => c === 'n' ? '\n' : c === 'r' ? '\r' : c === '$' ? '\\$' : c);
+      } else entry.value = raw;
+    } else {
+      entry.value = rest.replace(/(^|\s)#.*$/, '').trim();
+      entry.dollar = entry.value.includes('$');
+    }
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function closingQuote(body, quote) {
+  if (quote === "'") return body.indexOf("'");
+  for (let j = 0; j < body.length; j++) {
+    if (body[j] === '\\') j++;
+    else if (body[j] === '"') return j;
+  }
+  return -1;
+}
+
+// Last assignment wins, as in Compose. Values that could not be read are left out.
 export function parseEnv(text) {
   const values = {};
-  for (const raw of text.split('\n')) {
-    const line = raw.replace(/\r$/, '');
-    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-    if (!match) continue;
-    let value = match[2];
-    const quote = value[0];
-    if ((quote === '"' || quote === "'") && value.indexOf(quote, 1) > 0) value = value.slice(1, value.indexOf(quote, 1));
-    else value = value.replace(/\s+#.*$/, '').trim();
-    values[match[1]] = value;
-  }
+  for (const entry of parseEnvEntries(text)) if (!entry.error) values[entry.key] = entry.value;
   return values;
+}
+
+const FIX = 'Nothing was changed. Make it one line of JSON in single quotes, for example API_TOKENS=\'{"<token of 32+ characters>":"<owner>"}\', then run scripts/stack.sh up again.';
+
+// The token map of an API_TOKENS assignment, read strictly. Throws (without printing the value) when it is not a JSON object of owners.
+export function readTokens(entry, file) {
+  if (!entry) return {};
+  const where = `API_TOKENS in ${file}`;
+  if (entry.error) throw new Error(`${where} ${entry.error}. ${FIX}`);
+  if (entry.dollar) throw new Error(`${where} contains "$", which Docker Compose replaces with a variable. ${FIX}`);
+  const text = entry.value.trim();
+  if (!text) return {};
+  let parsed;
+  try { parsed = JSON.parse(text); } catch {
+    throw new Error(`${where} is not valid JSON as Docker Compose reads it${entry.quote ? '' : ' (in an unquoted value, " #" starts a comment)'}. ${FIX}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${where} is not a JSON object. ${FIX}`);
+  for (const owner of Object.values(parsed)) if (typeof owner !== 'string' || !owner.trim()) throw new Error(`${where} maps a token to an empty or non-text owner. ${FIX}`);
+  return parsed;
 }
 
 // Compose env-file line. Single quotes are literal in Compose, so no interpolation happens inside the value.
@@ -45,8 +107,8 @@ function writePrivate(path, content) {
   renameSync(temp, path);
 }
 
-function readToken(stackDir) {
-  const path = join(stackDir, 'token');
+function readToken(stackDir, name) {
+  const path = join(stackDir, name);
   if (existsSync(path)) {
     const token = readFileSync(path, 'utf8').trim();
     if (token.length < MIN_TOKEN || /[^A-Za-z0-9_-]/.test(token)) throw new Error(`${path} is not a valid token; delete it to generate a new one`);
@@ -58,43 +120,40 @@ function readToken(stackDir) {
   return { token, created: true };
 }
 
-// Replaces every API_TOKENS assignment in .env (or appends one). Returns the merged token map.
-function updateAgentEnv(envPath, token) {
-  const original = readFileSync(envPath, 'utf8');
-  const current = parseEnv(original).API_TOKENS;
-  let tokens = {};
-  if (current && current.trim()) {
-    try {
-      const parsed = JSON.parse(current);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
-      tokens = parsed;
-    } catch {
-      console.log('warning: API_TOKENS in .env was not a JSON object; replacing it with the stack token only');
-    }
-  }
-  // Keep the user's other valid tokens; the stack token always maps to the stack owner.
-  const merged = {};
-  for (const [key, owner] of Object.entries(tokens)) if (key.length >= MIN_TOKEN && typeof owner === 'string' && owner.trim()) merged[key] = owner;
-  merged[token] = OWNER;
-  const value = JSON.stringify(merged);
-  const assignment = line('API_TOKENS', value);
-  const lines = original.split('\n');
-  let found = false;
-  const updated = lines.map(raw => {
-    if (!/^\s*(?:export\s+)?API_TOKENS\s*=/.test(raw)) return raw;
-    found = true;
-    return assignment + (raw.endsWith('\r') ? '\r' : '');
-  });
-  let next = updated.join('\n');
-  if (!found) next = original + (original === '' || original.endsWith('\n') ? '' : '\n') + assignment + '\n';
-  if (next !== original) {
-    const mode = statSync(envPath).mode & 0o777;
-    const temp = `${envPath}.${process.pid}.tmp`;
-    writeFileSync(temp, next, { mode });
-    chmodSync(temp, mode);
-    renameSync(temp, envPath);
-    console.log(`Updated API_TOKENS in ${envPath} (other settings unchanged)`);
-  }
+// Both APIs refuse to start when any token is shorter than 32 characters, so those are left out of the stack, with a warning.
+function usable(tokens, file, warnings) {
+  const kept = {}, short = [];
+  for (const [token, owner] of Object.entries(tokens)) if (token.length >= MIN_TOKEN) kept[token] = owner; else short.push(owner);
+  if (short.length) warnings.push(`API_TOKENS in ${file} has ${short.length} token(s) shorter than ${MIN_TOKEN} characters (owner: ${short.join(', ')}). `
+    + 'Both APIs refuse such tokens, so the stack leaves them out. Replace them with longer tokens.');
+  return kept;
+}
+
+const timestamp = () => new Date().toISOString().replace(/[:.]/g, '-');
+
+// Merges the stack token into the effective (last) API_TOKENS assignment of .env, or appends one. Returns the map from .env.
+function updateAgentEnv(envPath, stackDir, token) {
+  const target = realpathSync(envPath); // a symlinked .env is edited where it points
+  const original = readFileSync(target, 'utf8');
+  const last = parseEnvEntries(original).filter(entry => entry.key === 'API_TOKENS').at(-1);
+  const existing = readTokens(last, envPath);
+  const merged = { ...existing, [token]: OWNER };
+  if (last && JSON.stringify(merged) === JSON.stringify(existing)) return merged;
+  const assignment = line('API_TOKENS', JSON.stringify(merged));
+  let next;
+  if (last) {
+    const lines = original.split('\n');
+    lines.splice(last.start, last.end - last.start + 1, assignment + (lines[last.end].endsWith('\r') ? '\r' : ''));
+    next = lines.join('\n');
+  } else next = original + (original === '' || original.endsWith('\n') ? '' : '\n') + assignment + '\n';
+  const backup = join(stackDir, `env-backup-${timestamp()}`);
+  writePrivate(backup, original);
+  const mode = statSync(target).mode & 0o777;
+  const temp = join(dirname(target), `.env.${process.pid}.tmp`);
+  writeFileSync(temp, next, { mode });
+  chmodSync(temp, mode);
+  renameSync(temp, target);
+  console.log(`Updated API_TOKENS in ${envPath}${target !== envPath ? ` (symlink to ${target})` : ''}; other settings unchanged. Backup: ${backup}`);
   return merged;
 }
 
@@ -130,7 +189,8 @@ export function prepare({ root, stackDir, docRoot, env = process.env }) {
   if (!existsSync(envPath)) throw new Error(`${envPath} not found. Create it with: cp .env.example .env, then set a model key (see docs/SETUP.md)`);
   mkdirSync(stackDir, { recursive: true, mode: 0o700 });
   chmodSync(stackDir, 0o700);
-  const fileEnv = parseEnv(readFileSync(envPath, 'utf8'));
+  const envText = readFileSync(envPath, 'utf8');
+  const fileEnv = parseEnv(envText);
   // Compose gives variables exported in the shell precedence over env files, so check what it will actually use.
   const effective = { ...fileEnv };
   for (const key of [...FORWARD, 'LLM_PROVIDER', 'LLM_GATEWAY_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY']) if (env[key] !== undefined) effective[key] = env[key];
@@ -148,9 +208,19 @@ export function prepare({ root, stackDir, docRoot, env = process.env }) {
       '         OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free  then run scripts/stack.sh up again.');
   }
 
-  const { token, created } = readToken(stackDir);
+  // Read every token map strictly before anything is written, so a bad value stops the run with .env untouched.
+  readTokens(parseEnvEntries(envText).filter(entry => entry.key === 'API_TOKENS').at(-1), envPath);
+  const docEnvPath = join(docRoot, '.env');
+  const docText = existsSync(docEnvPath) ? readFileSync(docEnvPath, 'utf8') : '';
+  const docOwn = parseEnv(docText);
+  const docTokens = readTokens(parseEnvEntries(docText).filter(entry => entry.key === 'API_TOKENS').at(-1), docEnvPath);
+
+  const { token, created } = readToken(stackDir, 'token');
   if (created) console.log(`Created a new access token in ${join(stackDir, 'token')}`);
-  const tokens = updateAgentEnv(envPath, token);
+  const smoke = readToken(stackDir, 'smoke-token');
+  if (smoke.created) console.log(`Created the smoke test token (owner ${SMOKE_OWNER}) in ${join(stackDir, 'smoke-token')}`);
+  const fromEnv = updateAgentEnv(envPath, stackDir, token);
+  const tokens = { ...usable(fromEnv, envPath, warnings), [token]: OWNER, [smoke.token]: SMOKE_OWNER };
   const apiTokens = JSON.stringify(tokens);
 
   // Inside the agent container, localhost is the container itself; reach the document API through the host.
@@ -162,27 +232,37 @@ export function prepare({ root, stackDir, docRoot, env = process.env }) {
   if (fileEnv.EXPENSEPILOT_API_URL && isLocalUrl(fileEnv.EXPENSEPILOT_API_URL))
     warnings.push('EXPENSEPILOT_API_URL points at localhost, which inside the agent container is the container itself; use host.docker.internal instead.');
 
-  // Document platform: its own .env (if any) is loaded first by stack.sh, so never override what it sets; API_TOKENS always comes from here.
-  const docEnvPath = join(docRoot, '.env');
-  const docOwn = existsSync(docEnvPath) ? parseEnv(readFileSync(docEnvPath, 'utf8')) : {};
-  const docLines = ['# Generated by scripts/stack.sh. Overrides for the document platform stack. Do not commit.', line('API_TOKENS', apiTokens)];
+  // Document platform: its own .env (if any) is loaded first by stack.sh, so never override what it sets, except API_TOKENS
+  // (its own tokens are kept and the stack tokens added) and AI_PROVIDER when DOC_AI_PROVIDER asks for it.
+  const docApiTokens = JSON.stringify({ ...usable(docTokens, docEnvPath, warnings), ...tokens });
+  const docLines = ['# Generated by scripts/stack.sh. Overrides for the document platform stack. Do not commit.', line('API_TOKENS', docApiTokens)];
   const forwarded = [];
+  if (Object.keys(docTokens).length) forwarded.push(`API_TOKENS (with the ${Object.keys(docTokens).length} token(s) from its own .env)`);
+  else forwarded.push('API_TOKENS');
   for (const key of FORWARD) {
     const value = (effective[key] || '').trim();
     if (value && !(docOwn[key] || '').trim()) { docLines.push(line(key, value)); forwarded.push(key); }
   }
   const openRouter = documentSupportsOpenRouter(docRoot);
-  const mapped = env.DOC_AI_PROVIDER || ({ openai: 'openai', gemini: 'gemini', openrouter: openRouter ? 'openrouter' : '' }[provider] || '');
-  if (mapped && !(docOwn.AI_PROVIDER || '').trim()) { docLines.push(line('AI_PROVIDER', mapped)); forwarded.push('AI_PROVIDER=' + mapped); }
+  const forced = (env.DOC_AI_PROVIDER || '').trim();
+  const mapped = forced || ({ openai: 'openai', gemini: 'gemini', openrouter: openRouter ? 'openrouter' : '' }[provider] || '');
+  if (forced || (mapped && !(docOwn.AI_PROVIDER || '').trim())) { docLines.push(line('AI_PROVIDER', mapped)); forwarded.push('AI_PROVIDER=' + mapped); }
   writePrivate(join(stackDir, 'document-platform.env'), docLines.join('\n') + '\n');
-  console.log(`Document platform settings: API_TOKENS${forwarded.length ? ', ' + forwarded.join(', ') : ''}`);
+  console.log(`Document platform settings: ${forwarded.join(', ')}`);
+  if (forced && (docOwn.AI_PROVIDER || '').trim() && docOwn.AI_PROVIDER.trim() !== forced)
+    console.log(`Note: DOC_AI_PROVIDER=${forced} overrides AI_PROVIDER=${docOwn.AI_PROVIDER.trim()} from ${docEnvPath}.`);
   if (provider === 'openrouter' && !openRouter && !mapped)
     console.log('Note: this document platform checkout has no OpenRouter support yet; its llm-service uses AI_PROVIDER=auto (local extraction unless it has its own Gemini/OpenAI key).');
   for (const warning of warnings) console.log('WARNING: ' + warning);
-  return { token, tokens, documentApiUrl, forwarded, warnings };
+  return { token, smokeToken: smoke.token, tokens, documentApiUrl, forwarded, warnings };
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('stack-env.mjs')) {
+function isMain() {
+  try { return !!process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === pathToFileURL(realpathSync(new URL(import.meta.url))).href; }
+  catch { return false; }
+}
+
+if (isMain()) {
   try {
     const root = process.env.STACK_ROOT, stackDir = process.env.STACK_DIR, docRoot = process.env.STACK_DOC_ROOT;
     if (!root || !stackDir || !docRoot) throw new Error('STACK_ROOT, STACK_DIR and STACK_DOC_ROOT are required (run scripts/stack.sh instead)');

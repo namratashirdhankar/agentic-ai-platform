@@ -7,14 +7,15 @@
 #   scripts/stack.sh logs [target] [docker compose logs options]
 #                                       target: agent | doc | <service> | agent:<service> | doc:<service>
 #   scripts/stack.sh token              print the access token to paste into the UI
-#   scripts/stack.sh smoke              end-to-end check of the running stack (scripts/smoke.ts)
+#   scripts/stack.sh smoke              end-to-end check of the running stack (scripts/smoke.ts), as the separate owner smoke-test
 #
 # Settings (environment): DOCUMENT_PLATFORM_PATH (default ../ai-document-intelligence-platform), STACK_WAIT_SECONDS (default 300),
-# DOC_AI_PROVIDER (force the document platform's AI_PROVIDER), STACK_DOCUMENT_API_URL (document API URL as seen from the agent container).
+# DOC_AI_PROVIDER (force the document platform's AI_PROVIDER), STACK_DOCUMENT_API_URL (document API URL as seen from the agent container),
+# STACK_DOC_PROJECT / STACK_AGENT_PROJECT (Compose project names, default medical-docs / medical-agent).
 # Secret values from .env are never printed. Works with macOS bash 3.2.
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 STACK_DIR=${STACK_DIR:-$ROOT/.stack}
 DOC_ROOT=${DOCUMENT_PLATFORM_PATH:-$ROOT/../ai-document-intelligence-platform}
 DOCKER=${DOCKER:-docker}
@@ -24,10 +25,19 @@ DOC_UI=${STACK_DOC_UI_URL:-http://127.0.0.1:8080}
 AGENT_API=${STACK_AGENT_URL:-http://127.0.0.1:3001}
 AGENT_UI=${STACK_UI_URL:-http://127.0.0.1:8081}
 TOKEN_FILE=$STACK_DIR/token
+SMOKE_TOKEN_FILE=$STACK_DIR/smoke-token
+# Fixed, distinct project names, so the two stacks never share containers or volumes whatever their directory names are.
+DOC_PROJECT=${STACK_DOC_PROJECT:-medical-docs}
+AGENT_PROJECT=${STACK_AGENT_PROJECT:-medical-agent}
 
-# Values exported in the shell take precedence over env files in Compose. These two are owned by this script:
-# a shell export of DOCUMENT_API_URL=http://localhost:3000/... (as used for `npm run dev`) would break the container.
-unset API_TOKENS DOCUMENT_API_URL
+# Values exported in the shell take precedence over env files in Compose. The stacks' own settings must not come from the shell:
+# API_TOKENS and DOCUMENT_API_URL are owned by this script (a shell export of DOCUMENT_API_URL=http://localhost:3000/..., as used
+# for `npm run dev`, would break the container); DATABASE_URL, REDIS_URL, UPLOAD_DIR, OCR_URL, LLM_URL and PORT from a local dev
+# shell would point the document containers at the host; COMPOSE_* would change the project or the files.
+unset API_TOKENS DOCUMENT_API_URL DATABASE_URL REDIS_URL UPLOAD_DIR OCR_URL LLM_URL PORT \
+  COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR
+# DOC_AI_PROVIDER is written to the generated env file; a shell AI_PROVIDER would win over it.
+if [ -n "${DOC_AI_PROVIDER:-}" ]; then unset AI_PROVIDER; fi
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -49,25 +59,53 @@ require_doc_root() {
   [ -f "$DOC_ROOT/docker-compose.yml" ] || fail "document platform not found at $DOC_ROOT
   Clone it next to this repository (git clone https://github.com/namratashirdhankar/ai-document-intelligence-platform ../ai-document-intelligence-platform)
   or set DOCUMENT_PLATFORM_PATH=/path/to/ai-document-intelligence-platform"
-  DOC_ROOT=$(cd "$DOC_ROOT" && pwd)
+  DOC_ROOT=$(cd "$DOC_ROOT" && pwd -P)
 }
 
-# Compose invocations. Each stack keeps its usual project name (its directory name), so plain `docker compose` in either repo
-# sees the same containers. Generated env files come last so they win over each repo's .env.
+check_projects() {
+  for name in "$DOC_PROJECT" "$AGENT_PROJECT"; do
+    case "$name" in ''|[!a-z0-9]*|*[!a-z0-9_-]*) fail "invalid Compose project name '$name' (lowercase letters, digits, - and _)";; esac
+  done
+  [ "$DOC_PROJECT" != "$AGENT_PROJECT" ] || fail "STACK_DOC_PROJECT and STACK_AGENT_PROJECT must differ"
+}
+
+# Compose invocations, each with its own fixed project name. Generated env files come last so they win over each repo's .env.
 agent_compose() {
-  set -- --project-directory "$ROOT" -f "$ROOT/docker-compose.yml" "$@"
+  set -- -p "$AGENT_PROJECT" --project-directory "$ROOT" -f "$ROOT/docker-compose.yml" "$@"
   if [ -f "$STACK_DIR/agent.env" ]; then
     if [ -f "$ROOT/.env" ]; then set -- --env-file "$ROOT/.env" --env-file "$STACK_DIR/agent.env" "$@"; else set -- --env-file "$STACK_DIR/agent.env" "$@"; fi
   fi
   "$DOCKER" compose "$@"
 }
 doc_compose() {
-  set -- --project-directory "$DOC_ROOT" -f "$DOC_ROOT/docker-compose.yml" "$@"
+  set -- -p "$DOC_PROJECT" --project-directory "$DOC_ROOT" -f "$DOC_ROOT/docker-compose.yml" "$@"
   if [ -f "$STACK_DIR/document-platform.env" ]; then
     if [ -f "$DOC_ROOT/.env" ]; then set -- --env-file "$DOC_ROOT/.env" --env-file "$STACK_DIR/document-platform.env" "$@"
     else set -- --env-file "$STACK_DIR/document-platform.env" "$@"; fi
   fi
   "$DOCKER" compose "$@"
+}
+
+# Earlier versions of this script (and plain `docker compose` in a repo) used the directory name as the project name.
+legacy_project() { basename "$1" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-' | sed 's/^[^a-z0-9]*//'; }
+# Prints the legacy project name when it differs from the current one and has containers. Args: dir current-project
+legacy_with_containers() {
+  local name ids; name=$(legacy_project "$1")
+  if [ -z "$name" ] || [ "$name" = "$2" ]; then return 0; fi
+  ids=$("$DOCKER" compose -p "$name" --project-directory "$1" -f "$1/docker-compose.yml" ps -a -q 2>/dev/null || true)
+  if [ -n "$ids" ]; then printf '%s\n' "$name"; fi
+}
+# Stops (never deletes the volumes of) stacks started under the old project names, which would hold the same ports.
+stop_legacy() {
+  local dir project name pair
+  for pair in "$DOC_ROOT|$DOC_PROJECT|STACK_DOC_PROJECT" "$ROOT|$AGENT_PROJECT|STACK_AGENT_PROJECT"; do
+    dir=${pair%%|*}; project=${pair#*|}; project=${project%%|*}
+    name=$(legacy_with_containers "$dir" "$project")
+    [ -n "$name" ] || continue
+    say "Stopping containers of Compose project '$name' (started by an earlier stack.sh or plain docker compose in $dir)."
+    say "  Its data volumes are kept. To keep using them instead of '$project', run: ${pair##*|}=$name scripts/stack.sh up"
+    "$DOCKER" compose -p "$name" --project-directory "$dir" -f "$dir/docker-compose.yml" down
+  done
 }
 
 # HTTP status of a URL, or 000 when nothing answers.
@@ -115,10 +153,12 @@ read_token() {
 }
 
 cmd_up() {
+  check_projects
   require_docker
   require_doc_root
   command -v curl >/dev/null 2>&1 || fail "curl is required"
   prepare_env
+  stop_legacy
   check_ports
   say "Starting the document platform ($DOC_ROOT)..."
   doc_compose up -d --build
@@ -137,30 +177,42 @@ The medical stack is running.
   Agent API:             $AGENT_API   (health: $AGENT_API/health)
   Document API:          $DOC_API   (health: $DOC_API/health)
 
-Access token (paste it into the UI when asked; same token for both APIs):
+Access token (paste it into the UI when asked; same token for both APIs; owner local-user):
   $token
 
-Next: scripts/stack.sh smoke     (end-to-end check)
+Next: scripts/stack.sh smoke     (end-to-end check; runs as the separate owner smoke-test, never as you)
       scripts/stack.sh logs api  (agent API logs)    scripts/stack.sh down   (stop)
 EOF
 }
 
 cmd_down() {
+  check_projects
   require_docker
-  local volumes=""
+  local volumes="" name
   if [ "${1:-}" = "--volumes" ] || [ "${1:-}" = "-v" ]; then volumes="--volumes"; fi
   agent_compose down ${volumes:+"$volumes"}
-  if [ -f "$DOC_ROOT/docker-compose.yml" ]; then DOC_ROOT=$(cd "$DOC_ROOT" && pwd); doc_compose down ${volumes:+"$volumes"}
+  name=$(legacy_with_containers "$ROOT" "$AGENT_PROJECT")
+  if [ -n "$name" ]; then say "Also stopping project '$name' (earlier stack.sh); its volumes are kept."; "$DOCKER" compose -p "$name" --project-directory "$ROOT" -f "$ROOT/docker-compose.yml" down; fi
+  if [ -f "$DOC_ROOT/docker-compose.yml" ]; then
+    DOC_ROOT=$(cd "$DOC_ROOT" && pwd -P); doc_compose down ${volumes:+"$volumes"}
+    name=$(legacy_with_containers "$DOC_ROOT" "$DOC_PROJECT")
+    if [ -n "$name" ]; then say "Also stopping project '$name' (earlier stack.sh); its volumes are kept."; "$DOCKER" compose -p "$name" --project-directory "$DOC_ROOT" -f "$DOC_ROOT/docker-compose.yml" down; fi
   else say "Document platform not found at $DOC_ROOT; skipped."; fi
 }
 
 cmd_status() {
+  check_projects
   require_docker
   require_doc_root
-  say "== Document platform ($DOC_ROOT)"; doc_compose ps || true
-  say ""; say "== Agent platform ($ROOT)"; agent_compose ps || true
+  local name pair
+  say "== Document platform ($DOC_ROOT, project $DOC_PROJECT)"; doc_compose ps || true
+  say ""; say "== Agent platform ($ROOT, project $AGENT_PROJECT)"; agent_compose ps || true
+  for pair in "$DOC_ROOT|$DOC_PROJECT" "$ROOT|$AGENT_PROJECT"; do
+    name=$(legacy_with_containers "${pair%%|*}" "${pair#*|}")
+    if [ -n "$name" ]; then say ""; say "NOTE: project '$name' (earlier stack.sh or plain docker compose) also has containers; scripts/stack.sh up or down stops them."; fi
+  done
   say ""; say "== Health"
-  local name url code
+  local url code
   for pair in "document API|$DOC_API/health" "document UI|$DOC_UI/" "agent API|$AGENT_API/health" "agent UI|$AGENT_UI/"; do
     name=${pair%%|*}; url=${pair#*|}; code=$(http_status "$url")
     if [ "$code" = 200 ]; then say "  ok    $name  $url"; else say "  DOWN  $name  $url (HTTP $code)"; fi
@@ -168,6 +220,7 @@ cmd_status() {
 }
 
 cmd_logs() {
+  check_projects
   require_docker
   local target=${1:-all}
   if [ $# -gt 0 ]; then shift; fi
@@ -184,9 +237,14 @@ cmd_logs() {
   esac
 }
 
+# Runs as the smoke-test owner (STACK_DIR/smoke-token), never with your token, so your records are never touched.
 cmd_smoke() {
   [ -d "$ROOT/node_modules/tsx" ] || fail "dependencies are missing. Run: npm install"
-  local token; token=$(read_token)
+  command -v node >/dev/null 2>&1 || fail "node (22+) is required. Install it from https://nodejs.org or: brew install node"
+  [ -s "$SMOKE_TOKEN_FILE" ] || fail "no smoke test token yet ($SMOKE_TOKEN_FILE). Run: scripts/stack.sh up"
+  local token; token=$(tr -d '[:space:]' < "$SMOKE_TOKEN_FILE")
+  # `--import tsx` resolves from the working directory, so run from the repository whatever the caller's directory is.
+  cd "$ROOT"
   SMOKE_TOKEN=$token SMOKE_DOCUMENT_URL=${SMOKE_DOCUMENT_URL:-$DOC_API} SMOKE_AGENT_URL=${SMOKE_AGENT_URL:-$AGENT_API} SMOKE_UI_URL=${SMOKE_UI_URL:-$AGENT_UI} \
     node --import tsx "$ROOT/scripts/smoke.ts"
 }
