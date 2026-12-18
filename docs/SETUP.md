@@ -5,7 +5,7 @@ The agent platform runs a LangGraph agent API backed by PostgreSQL. Two domains 
 - **Medical** (`/chat/...`): prescription records, document upload proxy and the medical chat UI.
 - **ExpensePilot finance** (`/expensepilot/chat/...`): transactions, categories and spending summaries. Mounted only when `AGENT_SHARED_SECRET` is set. The ExpensePilot Worker proxies `/agent/platform` to it.
 
-Every write (create, update, delete) pauses for human approval. Model calls go through **LLM Gateway**. No OpenAI key is required.
+Every write (create, update, delete) pauses for human approval. Model calls go through an OpenAI-compatible provider: **LLM Gateway** (default), **OpenRouter** or direct OpenAI.
 
 ## 1. Configure the model
 
@@ -15,12 +15,21 @@ The API fails fast at startup when no model key is set.
 cp .env.example .env
 ```
 
-Set in `.env`:
+Set one provider key in `.env`:
 
-- `LLM_GATEWAY_API_KEY`: required. Get a key from LLM Gateway (https://llmgateway.io).
-- `LLM_GATEWAY_MODEL`: optional, default `gpt-4o-mini`.
-- `LLM_GATEWAY_BASE_URL`: optional, default `https://api.llmgateway.io/v1`.
-- `OPENAI_API_KEY`: leave empty. It is only a fallback when the gateway key is absent.
+| Provider | Key | Model (default) | Base URL (default) |
+| --- | --- | --- | --- |
+| LLM Gateway (https://llmgateway.io) | `LLM_GATEWAY_API_KEY` | `LLM_GATEWAY_MODEL` (`gpt-4o-mini`) | `LLM_GATEWAY_BASE_URL` (`https://api.llmgateway.io/v1`) |
+| OpenRouter (https://openrouter.ai) | `OPENROUTER_API_KEY` | `OPENROUTER_MODEL` (`openai/gpt-4o-mini`) | `OPENROUTER_BASE_URL` (`https://openrouter.ai/api/v1`) |
+| OpenAI | `OPENAI_API_KEY` | `OPENAI_MODEL` (`gpt-4o-mini`) | fixed |
+
+Selection: when `LLM_PROVIDER` is `gateway`, `openrouter` or `openai`, that provider is used and its key is required. When `LLM_PROVIDER` is empty, the first provider with a key wins, in the order gateway, OpenRouter, OpenAI. Any other `LLM_PROVIDER` value fails at startup.
+
+OpenRouter model ids are provider-prefixed, for example `openai/gpt-4o-mini` or `anthropic/claude-haiku-4-5`.
+
+`npm run dev` and `npm start` load `.env` from the repository root automatically. Variables already set in your shell take precedence over `.env`. Docker Compose reads the same file.
+
+OpenRouter keys can carry a per-key credit limit. A key with a $0 limit returns `403 Key limit exceeded` for paid models; raise the limit at https://openrouter.ai/settings/keys or use a `:free` model id.
 
 Never commit `.env`. Keys are never logged.
 
@@ -44,14 +53,14 @@ Local development:
 ```bash
 npm install
 export DATABASE_URL=postgresql://agent:agent@127.0.0.1:5433/agents
-export LLM_GATEWAY_API_KEY=...        # from .env
+export LLM_GATEWAY_API_KEY=...        # or OPENROUTER_API_KEY / OPENAI_API_KEY, from .env
 export API_TOKENS='{"<32+ char token>":"owner-id"}'
 export DOCUMENT_API_URL=http://localhost:3000/api/v1/
 npm run dev                           # listens on PORT (default 3001)
 curl http://127.0.0.1:3001/health
 ```
 
-To run the whole API in Docker, set `LLM_GATEWAY_API_KEY`, `API_TOKENS`, and the optional ExpensePilot settings in `.env`, then run `docker compose up --build -d`. The API is published on `127.0.0.1:3001` and the UI on `127.0.0.1:8081`.
+To run the whole API in Docker, set a provider key (see section 1), `API_TOKENS`, and the optional ExpensePilot settings in `.env`, then run `docker compose up --build -d`. The API is published on `127.0.0.1:3001` and the UI on `127.0.0.1:8081`.
 
 ## 4. ExpensePilot integration
 

@@ -8,8 +8,8 @@
   "scripts": {
     "build": "tsc",
     "test": "node --import tsx --test backend/tests/*.test.ts",
-    "start": "node dist/backend/src/server.js",
-    "dev": "tsx watch backend/src/server.ts",
+    "start": "node --env-file-if-exists=.env dist/backend/src/server.js",
+    "dev": "tsx watch --env-file-if-exists=.env backend/src/server.ts",
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
     "ui": "vite frontend --config frontend/vite.config.ts",
