@@ -13,6 +13,44 @@ import type { Telemetry } from './telemetry.js';
 type Graph=ReturnType<typeof buildAgent>;
 const id=z.string().uuid();
 export type GraphFactory=(token:string,agent:string)=>Graph;
+// Errors from the model provider (rate limits, quota, bad key, unknown model) carry an HTTP status from the provider's client.
+// They are reported as actionable 502/503/504 responses instead of a bare 500. The provider's message is never echoed.
+const busy='The AI model is busy right now. Try again in a minute.';
+const usedUp='The AI model provider\'s usage limit for this key is used up. Add credits or try again later.';
+const rejectedKey='The AI model provider rejected the API key or its credit limit. Check the provider key and its limit.';
+// Class names of model client errors raised before any HTTP status exists (OpenAI SDK, Google Generative AI SDK).
+const modelClientError=(error:object)=>{
+  for(let p=Object.getPrototypeOf(error);p&&p!==Object.prototype;p=Object.getPrototypeOf(p)){
+    const name=p.constructor?.name;
+    if(typeof name==='string'&&(/^APIConnection(Timeout)?Error$/.test(name)||name.startsWith('GoogleGenerativeAI')))return name;
+  }
+  return '';
+};
+export function modelFailure(error:unknown):{status:number,error:string}|null{
+  if(!error||typeof error!=='object'||error instanceof ApiError||error instanceof z.ZodError||'expose' in error)return null;
+  const e=error as {status?:unknown,lc_error_code?:unknown,message?:unknown,name?:unknown};
+  const code=typeof e.lc_error_code==='string'?e.lc_error_code:'',status=typeof e.status==='number'?e.status:0;
+  const message=typeof e.message==='string'?e.message:'',name=typeof e.name==='string'?e.name:'',client=modelClientError(error);
+  // The 120 s request signal. The run stopped at a step boundary; nothing after it ran.
+  if(typeof DOMException!=='undefined'&&error instanceof DOMException&&name==='TimeoutError')
+    return {status:504,error:'The request took too long. Try a narrower question.'};
+  // Model client timeouts: LangChain rethrows the OpenAI SDK's timeout as a plain Error named TimeoutError.
+  if(!status&&(client==='APIConnectionTimeoutError'||(name==='TimeoutError'&&/timed out/i.test(message))))
+    return {status:504,error:'The AI model did not respond in time. Try again shortly.'};
+  if(!status&&(client==='APIConnectionError'||(client.startsWith('GoogleGenerativeAI')&&/fetch failed|ECONNREFUSED|ENOTFOUND|ECONNRESET|network/i.test(message))))
+    return {status:502,error:'Could not reach the AI model provider. Check the network and the provider URL.'};
+  if(!code.startsWith('MODEL_')&&!status)return null;
+  if(code==='MODEL_RATE_LIMIT'||status===429){
+    // A daily limit is used up; a per-minute or per-second limit (Gemini says so in the message or its RetryInfo) clears soon.
+    if(/per[-_ ]?day|daily/i.test(message))return {status:503,error:usedUp};
+    if(/per[-_ ]?(minute|second)|per[-_ ]?(min|sec)\b|requests per|retry in|RetryInfo/i.test(message))return {status:503,error:busy};
+    return {status:503,error:/quota|credits?\b|insufficient_quota|billing/i.test(message)?usedUp:busy};
+  }
+  if(code==='MODEL_AUTHENTICATION'||status===401||status===403)return {status:502,error:rejectedKey};
+  if(status===400&&/API key not valid|API_KEY_INVALID|invalid api key/i.test(message))return {status:502,error:rejectedKey};
+  if(code==='MODEL_NOT_FOUND'||status===404)return {status:502,error:'The configured AI model was not found. Check the model name.'};
+  return {status:502,error:'The AI model provider returned an error. Try again shortly.'};
+}
 // One app per agent domain. Each domain has its own authentication, conversations and routes.
 export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='medical',authenticateRequest,telemetry=async()=>{}}:{
   tokens?:Record<string,string>,store:ConversationStore,graphFactory:GraphFactory,documentApiUrl:string,agentId?:string,authenticateRequest?:express.RequestHandler,telemetry?:Telemetry
@@ -98,7 +136,12 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
       const metric={requestId:body.requestId,agentId,status:result.status,durationMs:Date.now()-started,...result.stats};
       try{await store.recordMetric(metric);await telemetry(metric);}catch{console.warn('Metadata reporting unavailable');}
       if(streaming){res.write('event: result\ndata: '+JSON.stringify(result)+'\n\n');res.end();}else res.json(result);
-    }catch(error){if(res.headersSent){res.write('event: error\ndata: {"error":"Execution failed; reload conversation state"}\n\n');res.end();}else next(error);}
+    }catch(error){
+      const model=modelFailure(error);
+      if(model)console.error(`Model provider error: ${model.status} ${(error as Error).name||'Error'}`);
+      if(res.headersSent){res.write('event: error\ndata: '+JSON.stringify({error:model?.error||'Execution failed; reload conversation state'})+'\n\n');res.end();}
+      else if(model)res.status(model.status).json({error:model.error});else next(error);
+    }
     finally {if(claimed)await store.release(owner,conversation);}
   };
   app.post('/chat/messages',execute);app.post('/chat/approvals/:id',execute);
@@ -122,7 +165,11 @@ export function createApp({tokens={},store,graphFactory,documentApiUrl,agentId='
     if (error instanceof multer.MulterError) {
       res.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({error:error.code === 'LIMIT_FILE_SIZE' ? 'File must be 10 MB or smaller' : 'Invalid upload'});return;
     }
-    const status=error instanceof z.ZodError?400:error instanceof ApiError?error.status:500;
+    // Body-parser errors (malformed JSON, oversized body) carry their own client status.
+    const parser=error&&typeof error==='object'&&'expose' in error&&typeof (error as {status?:unknown}).status==='number'?(error as unknown as {status:number}).status:0;
+    if(parser===413){res.status(413).json({error:'request body too large'});return;}
+    const status=error instanceof z.ZodError||parser===400?400:error instanceof ApiError?error.status:500;
+    if(status===500)console.error('Request failed:',(error as Error)?.name||'Error');
     res.status(status).json({error:status===400?'invalid input':status===500?'internal error':(error as Error).message});
   });
   return app;
