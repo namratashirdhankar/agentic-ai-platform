@@ -11,7 +11,7 @@ import { MemorySaver } from '@langchain/langgraph';
 import { createApp } from '../../src/platform/app.js';
 import { ConversationStore } from '../../src/platform/store.js';
 import { DocumentClient } from '../../src/platform/client.js';
-import { medicalTools, writeTools } from '../../src/agents/medical/tools.js';
+import { medicalTools, writeTools, prepareMedicalArgs } from '../../src/agents/medical/tools.js';
 import { medicalPrompt } from '../../src/agents/medical/prompt.js';
 import { buildAgent, type Model } from '../../src/platform/graph.js';
 
@@ -92,7 +92,7 @@ export async function startStack(model: Model): Promise<Stack> {
   const store = new ConversationStore(agentDb); await store.setup();
   const checkpointer = new MemorySaver();
   const app = createApp({ tokens: { [alice]: 'alice', [bob]: 'bob' }, store, documentApiUrl: documentUrl,
-    graphFactory: credential => buildAgent({ model, tools: medicalTools(new DocumentClient(documentUrl, credential)), writes: writeTools, prompt: medicalPrompt, checkpointer }) });
+    graphFactory: credential => buildAgent({ model, tools: medicalTools(new DocumentClient(documentUrl, credential)), writes: writeTools, prepareArgs: prepareMedicalArgs, prompt: medicalPrompt, checkpointer }) });
   const server: Server = app.listen(0, '127.0.0.1');
   const base = `http://127.0.0.1:${await listen(server)}`;
   const to = (origin: string): Request => (path, method = 'GET', body, credential = alice) => fetch(origin + path, { method,

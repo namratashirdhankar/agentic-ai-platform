@@ -14,7 +14,7 @@ import { MemorySaver } from '@langchain/langgraph';
 import { createApp } from '../src/platform/app.js';
 import { ConversationStore } from '../src/platform/store.js';
 import { DocumentClient } from '../src/platform/client.js';
-import { medicalTools, writeTools } from '../src/agents/medical/tools.js';
+import { medicalTools, writeTools, prepareMedicalArgs } from '../src/agents/medical/tools.js';
 import { medicalPrompt } from '../src/agents/medical/prompt.js';
 import { buildAgent } from '../src/platform/graph.js';
 
@@ -89,7 +89,7 @@ test('smoke test passes against the in-process stack as the smoke-test owner, cl
   } };
   const documentApiUrl = `${documentBase}/api/v1/`;
   const agent = createApp({ tokens, store, documentApiUrl,
-    graphFactory: credential => buildAgent({ model, tools: medicalTools(new DocumentClient(documentApiUrl, credential)), writes: writeTools, prompt: medicalPrompt, checkpointer }) });
+    graphFactory: credential => buildAgent({ model, tools: medicalTools(new DocumentClient(documentApiUrl, credential)), writes: writeTools, prepareArgs: prepareMedicalArgs, prompt: medicalPrompt, checkpointer }) });
   // Stands in for the nginx UI container: serves the app page and forwards /chat to the agent API.
   const ui = express();
   ui.get('/', (_req, res) => { res.type('html').send('<!doctype html><html><body><div id="root"></div></body></html>'); });
