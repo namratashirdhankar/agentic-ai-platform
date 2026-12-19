@@ -37,6 +37,13 @@ function schemaIssues(tool:StructuredToolInterface|undefined,args:unknown):strin
 export interface Model { invoke(messages:BaseMessage[],config?:RunnableConfig):Promise<AIMessage> }
 // Shown to the model when a write may have been applied but its response was lost.
 const defaultUnknownOutcome='The change may have been saved. Read the current records before proposing it again; do not claim success or failure.';
+// A service refusal the model can explain to the user, keyed by the service's HTTP status. The service's own message
+// is never forwarded. A stale version or duplicate record (409) is not the same as a missing record (404).
+const refusals:Record<number,{reason:string,message:string}>={
+  400:{reason:'invalid_request',message:'The service rejected the request as invalid. Nothing was changed. Do not claim success or invent results.'},
+  404:{reason:'not_found',message:'The record was not found, or it is not yours. Nothing was changed. Do not claim success or invent results.'},
+  409:{reason:'conflict',message:'The service refused this because it conflicts with the stored data: for example the record changed since it was read, or a different record already exists. Nothing was changed. Read the current record before proposing again; do not claim success.'},
+};
 export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySaver(),maxSteps=12,maxToolCalls=20,maxCallsPerTurn=8,unknownOutcomeMessage=defaultUnknownOutcome}: {
   model:Model,tools:StructuredToolInterface[],writes:Set<string>,prompt:string,checkpointer?:BaseCheckpointSaver,maxSteps?:number,maxToolCalls?:number,maxCallsPerTurn?:number,unknownOutcomeMessage?:string
 }) {
@@ -92,7 +99,7 @@ export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySav
           if(unknown) unknownOps={[argsKey]:operationId};
           content = unknown
             ? JSON.stringify({error:'outcome_unknown',message:unknownOutcomeMessage})
-            : JSON.stringify({error:'tool_failed',message:'The operation did not complete. Do not claim success or invent results.'});
+            : JSON.stringify({error:'tool_failed',...(error instanceof ApiError&&refusals[error.status])||{message:'The operation did not complete. Do not claim success or invent results.'}});
         }
       }
       return {messages:[new ToolMessage({content,tool_call_id:call.id,name:call.name})],cursor:s.cursor+1,approval:null,unknownOps,toolCalls:s.toolCalls+1,toolErrors:s.toolErrors+(failed?1:0)};

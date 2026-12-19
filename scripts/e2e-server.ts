@@ -115,7 +115,7 @@ function decide(messages:BaseMessage[]):Step{
       const changed=result.medicines.find((m:{name:string})=>'medicine' in intent&&m.name.toLowerCase()===intent.medicine?.toLowerCase());
       return {text:`Updated ${changed?.name??'the record'} to ${changed?.dosage??'the reviewed value'} in prescription ${result.id} (version ${result.version}).`};
     }
-    case 'delete_prescription':return result?.deleted===true?{text:`Deleted prescription ${result.id}.`}:{text:'I could not confirm that the record was deleted.'};
+    case 'delete_prescription':return result?.status==='deleted'?{text:`Deleted prescription ${result.id}.`}:{text:'I could not confirm that the record was deleted.'};
     case 'compare_prescriptions':{
       const describe=(m:{name:string,dosage:string|null})=>m.dosage?`${m.name} ${m.dosage}`:m.name;
       const lines=[...result.changed.map((c:any)=>`Changed: ${c.after.name} dosage ${c.before.dosage??'not documented'} → ${c.after.dosage??'not documented'}`),
