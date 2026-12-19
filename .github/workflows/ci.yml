@@ -75,3 +75,33 @@ jobs:
       - run: npm run test:ui
         env:
           CI: 'true'
+  e2e:
+    # The real UI against the real agent API and document platform (scripts/e2e-server.ts); only external AI services are synthetic.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the document platform
+        uses: actions/checkout@v4
+        with:
+          repository: namratashirdhankar/ai-document-intelligence-platform
+          path: .integration/document-platform
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm ci --ignore-scripts
+        working-directory: .integration/document-platform
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+        env:
+          CI: 'true'
+          DOCUMENT_PLATFORM_PATH: ${{ github.workspace }}/.integration/document-platform
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-report
+          path: |
+            playwright-report/e2e
+            test-results/e2e
+          retention-days: 7

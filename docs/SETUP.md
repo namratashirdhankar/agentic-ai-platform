@@ -184,4 +184,12 @@ TEST_DATABASE_URL=postgresql://agent:agent@127.0.0.1:5433/agents npm test
 
 CI (`.github/workflows/ci.yml`) runs all of them. The ExpensePilot repository is private, so CI checks it out only when the `EXPENSEPILOT_REPO_TOKEN` secret (a read-only token for expense-tracker) is set.
 
-Frontend end-to-end tests run with `npm run build:ui && npm run test:ui` (Playwright).
+Frontend tests with mocked API responses run with `npm run build:ui && npm run test:ui` (Playwright).
+
+Browser end-to-end tests drive the real UI against the real agent API and the real document platform API and worker, with no mocked routes:
+
+```bash
+DOCUMENT_PLATFORM_PATH=../ai-document-intelligence-platform npm run test:e2e
+```
+
+`scripts/e2e-server.ts` starts the agent API on 127.0.0.1:3001 and the document platform on 127.0.0.1:3101, both on fresh in-memory PGlite databases, and the specs in `frontend/tests/e2e` reset them before each test. OCR, the platform's LLM extraction, embeddings and the chat model are synthetic: a scripted model picks tools from the conversation and streams its answers word by word. The ports must be free; a running agent API is never reused. Covered: connecting (and a wrong token), upload → review → edit → save, dosage update approve and reject, deletion, comparison with source previews, streamed answers with progress labels, switching and reopening conversations after a reload, a model usage-limit error, and a 390px layout.

@@ -16,7 +16,8 @@
     "build:ui": "vite build frontend --config frontend/vite.config.ts",
     "test:ui": "playwright test",
     "smoke": "node --import tsx scripts/smoke.ts",
-    "stack": "bash scripts/stack.sh"
+    "stack": "bash scripts/stack.sh",
+    "test:e2e": "playwright test --config playwright.e2e.config.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
