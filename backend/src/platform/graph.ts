@@ -44,8 +44,11 @@ const refusals:Record<number,{reason:string,message:string}>={
   404:{reason:'not_found',message:'The record was not found, or it is not yours. Nothing was changed. Do not claim success or invent results.'},
   409:{reason:'conflict',message:'The service refused this because it conflicts with the stored data: for example the record changed since it was read, or a different record already exists. Nothing was changed. Read the current record before proposing again; do not claim success.'},
 };
-export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySaver(),maxSteps=12,maxToolCalls=20,maxCallsPerTurn=8,unknownOutcomeMessage=defaultUnknownOutcome}: {
-  model:Model,tools:StructuredToolInterface[],writes:Set<string>,prompt:string,checkpointer?:BaseCheckpointSaver,maxSteps?:number,maxToolCalls?:number,maxCallsPerTurn?:number,unknownOutcomeMessage?:string
+// prepareArgs: optional per-domain clean-up of a proposed call's arguments (for example placeholder text to null), applied
+// before validation and review, so the reviewer sees exactly what would be saved.
+export type PrepareArgs=(tool:string,args:Record<string,unknown>)=>Record<string,unknown>;
+export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySaver(),maxSteps=12,maxToolCalls=20,maxCallsPerTurn=8,unknownOutcomeMessage=defaultUnknownOutcome,prepareArgs}: {
+  model:Model,tools:StructuredToolInterface[],writes:Set<string>,prompt:string,checkpointer?:BaseCheckpointSaver,maxSteps?:number,maxToolCalls?:number,maxCallsPerTurn?:number,unknownOutcomeMessage?:string,prepareArgs?:PrepareArgs
 }) {
   const registry=new Map(tools.map(t=>[t.name,t]));
   const next=(s:typeof State.State):'review'|'execute'|'agent'=>s.cursor < s.calls.length ? writes.has(s.calls[s.cursor].name)?'review':'execute':'agent';
@@ -60,8 +63,9 @@ export function buildAgent({model,tools,writes,prompt,checkpointer=new MemorySav
       const operationKey=randomUUID();
       // A write proposal that its own tool would reject is marked here, never shown to the reviewer, and returned to the model with the reasons.
       const calls=(response.tool_calls||[]).map((c,i)=>{
-        const call:Call={name:c.name,id:c.id||`call-${s.steps}-${i}`,args:c.args,operationKey};
-        const invalid=writes.has(c.name)?schemaIssues(registry.get(c.name),c.args):undefined;
+        const args=prepareArgs?prepareArgs(c.name,c.args):c.args;
+        const call:Call={name:c.name,id:c.id||`call-${s.steps}-${i}`,args,operationKey};
+        const invalid=writes.has(c.name)?schemaIssues(registry.get(c.name),args):undefined;
         return invalid?{...call,invalid}:call;
       });
       return {messages:[response],calls,cursor:0,steps:s.steps+1,approval:null,...usage};

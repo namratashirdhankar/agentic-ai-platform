@@ -23,7 +23,7 @@ import { createApp } from '../backend/src/platform/app.js';
 import { ConversationStore } from '../backend/src/platform/store.js';
 import { DocumentClient } from '../backend/src/platform/client.js';
 import { buildAgent } from '../backend/src/platform/graph.js';
-import { medicalTools, writeTools } from '../backend/src/agents/medical/tools.js';
+import { medicalTools, writeTools, prepareMedicalArgs } from '../backend/src/agents/medical/tools.js';
 import { medicalPrompt } from '../backend/src/agents/medical/prompt.js';
 
 const E2E_TOKEN='e2e-browser-token-0123456789abcdef0123456789';
@@ -161,7 +161,7 @@ const store=new ConversationStore(agentDb,fileURLToPath(new URL('../drizzle',imp
 let checkpointer=new MemorySaver();
 const model=new ScriptedChatModel({});
 const agentApp=createApp({tokens,store,documentApiUrl:documentUrl,graphFactory:token=>buildAgent({model,tools:medicalTools(new DocumentClient(documentUrl,token)),
-  writes:writeTools,prompt:medicalPrompt+'\nCurrent time: 2026-12-18T09:00:00.000Z; user timezone: Asia/Kolkata.',checkpointer:checkpointer})});
+  writes:writeTools,prepareArgs:prepareMedicalArgs,prompt:medicalPrompt+'\nCurrent time: 2026-12-18T09:00:00.000Z; user timezone: Asia/Kolkata.',checkpointer:checkpointer})});
 const app=express();
 const testOnly:express.RequestHandler=(req,res,next)=>req.get('authorization')===`Bearer ${E2E_TOKEN}`?next():void res.status(401).json({error:'authentication required'});
 app.use('/__test',testOnly);

@@ -12,6 +12,24 @@ export const isPlaceholder = (value:string) => {
   const text = value.trim().replace(/\s+/g,' ').toLowerCase().replace(/\.$/,'');
   return placeholders.has(text) || /^[-\u2013\u2014]+$/.test(text);
 };
+// Models write placeholders for missing values even when told not to (seen live: 11 rejected proposals in a row).
+// Before review, optional fields holding only a placeholder become null, so the reviewer sees an empty field and the
+// model does not have to retry. A medicine name cannot be made up, so a placeholder name is still rejected.
+const optionalFields = ['prescriptionDate','doctorName','diagnosis','notes'];
+const medicineFields = ['dosage','frequency','duration','instructions'];
+const blank = (value:unknown) => typeof value === 'string' && (isPlaceholder(value) || !value.trim());
+export function prepareMedicalArgs(name:string,args:Record<string,unknown>):Record<string,unknown> {
+  if (!writeTools.has(name) || name === 'delete_prescription') return args;
+  const out:Record<string,unknown> = { ...args };
+  for (const key of optionalFields) if (key in out && blank(out[key])) out[key] = null;
+  if (Array.isArray(out.medicines)) out.medicines = out.medicines.map(m => {
+    if (!m || typeof m !== 'object') return m;
+    const copy:Record<string,unknown> = { ...m as Record<string,unknown> };
+    for (const key of medicineFields) if (key in copy && blank(copy[key])) copy[key] = null;
+    return copy;
+  });
+  return out;
+}
 const text = z.string().trim().min(1).max(2000);
 const notPlaceholder = { message: 'Use null for a missing value, not a placeholder such as "None"' };
 const nullable = text.refine(value => !isPlaceholder(value), notPlaceholder).nullable().optional();

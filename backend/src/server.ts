@@ -11,7 +11,7 @@ import { buildAgent } from './platform/graph.js';
 import { DocumentClient } from './platform/client.js';
 import { validateServiceUrl } from './platform/config.js';
 import { expensePilotAuthentication } from './platform/delegated-auth.js';
-import { medicalTools,writeTools } from './agents/medical/tools.js';
+import { medicalTools,writeTools,prepareMedicalArgs } from './agents/medical/tools.js';
 import { medicalPrompt } from './agents/medical/prompt.js';
 import { expensePilotTools,expensePilotWriteTools } from './agents/expensepilot/tools.js';
 import { expensePilotPrompt,expensePilotUnknownOutcome } from './agents/expensepilot/prompt.js';
@@ -38,7 +38,7 @@ if(process.env.AGENT_SHARED_SECRET){
 root.use(createApp({tokens,store,telemetry,documentApiUrl:apiUrl,graphFactory:token=>{
   const tools=medicalTools(new DocumentClient(apiUrl,token));
   const model=createChatModel().bindTools(tools);
-  return buildAgent({model,tools,writes:writeTools,prompt:medicalPrompt+'\n'+time,checkpointer});
+  return buildAgent({model,tools,writes:writeTools,prompt:medicalPrompt+'\n'+time,checkpointer,prepareArgs:prepareMedicalArgs});
 }}));
 const server=root.listen(Number(process.env.PORT||3001),()=>console.log('Agent API listening'));
 for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>server.close(async()=>{await pool.end();await checkpointer.end();process.exit(0);}));

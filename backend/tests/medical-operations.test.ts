@@ -370,15 +370,13 @@ test('duplicate save: saving the same document again returns the existing record
     assert.equal((await s.row(saved.id)).medicines[0].dosage, null);
   }));
 
-test('invalid proposal: a placeholder in an update is never shown, the model is told and proposes a valid one', { skip }, () =>
+test('placeholder in an update: "None" is turned into null before review, so the model needs no retry', { skip }, () =>
   withStack(async (s, { used, received }) => {
     const record = await s.seed({ medicines: [lisinopril] }), conversation = await s.conversation();
     const proposal = await s.send(conversation, 'Mark the frequency of Lisinopril as not documented');
-    assert.deepEqual(used, ['search_prescriptions', 'update_prescription', 'update_prescription']);
-    const invalid = received.find(r => r.result.error === 'invalid_proposal')!;
-    assert.equal(invalid.name, 'update_prescription'); assert.match(invalid.result.message, /Not shown to the user/);
-    assert.match(invalid.result.message, /medicines\.0\.frequency: Use null for a missing value/);
-    // Only the corrected proposal reaches the reviewer.
+    assert.deepEqual(used, ['search_prescriptions', 'update_prescription']);
+    assert.ok(!received.some(r => r.result.error === 'invalid_proposal'), 'no rejection round trip');
+    // The reviewer sees null, never the placeholder.
     assert.equal(proposal.status, 'awaiting_approval'); assert.equal(proposal.pending.length, 1);
     assert.deepEqual(proposal.pending[0].args, { id: record.id, version: 1, medicines: [{ ...lisinopril, frequency: null }] });
     assert.ok(!JSON.stringify(proposal).includes('"None"'));

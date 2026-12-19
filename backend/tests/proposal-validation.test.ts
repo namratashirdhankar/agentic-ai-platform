@@ -6,7 +6,7 @@ import { tool } from '@langchain/core/tools';
 import { AIMessage, HumanMessage, type BaseMessage } from '@langchain/core/messages';
 import { Command, MemorySaver } from '@langchain/langgraph';
 import { DocumentClient } from '../src/platform/client.js';
-import { medicalTools, medicine, writeTools } from '../src/agents/medical/tools.js';
+import { medicalTools, medicine, prepareMedicalArgs, writeTools } from '../src/agents/medical/tools.js';
 import { buildAgent } from '../src/platform/graph.js';
 
 const documentId = '11111111-1111-4111-8111-111111111111';
@@ -108,4 +108,37 @@ test('an approval pending from before the deploy still reaches the reviewer, and
     if (saved) { assert.equal(sent[0].diagnosis, null); assert.equal(out.toolErrors, 0); }
     else { assert.equal(result.error, 'invalid_arguments'); assert.equal(out.toolErrors, 1); }
   }
+});
+
+test('prepareMedicalArgs turns placeholder text in optional fields into null and leaves everything else alone', () => {
+  const args = { ...draft('None'), notes: ' n/a ', doctorName: 'Not specified', prescriptionDate: '—',
+    medicines: [{ name: 'Example', dosage: '5 mg', frequency: 'None', duration: '', instructions: 'Nil by mouth' }, 'odd'] };
+  const out = prepareMedicalArgs('create_prescription', args) as any;
+  assert.equal(out.diagnosis, null); assert.equal(out.notes, null); assert.equal(out.doctorName, null); assert.equal(out.prescriptionDate, null);
+  assert.deepEqual(out.medicines[0], { name: 'Example', dosage: '5 mg', frequency: null, duration: null, instructions: 'Nil by mouth' });
+  assert.equal(out.medicines[1], 'odd'); assert.equal(out.documentId, documentId);
+  assert.equal(args.diagnosis, 'None', 'the input is not mutated');
+  // A placeholder medicine name is not silently blanked: it still fails validation.
+  const named = prepareMedicalArgs('create_prescription', { ...draft(null), medicines: [{ name: 'None' }] }) as any;
+  assert.equal(named.medicines[0].name, 'None');
+  // Fields that were absent stay absent (an update only sends what changes).
+  assert.deepEqual(prepareMedicalArgs('update_prescription', { id: 'x', version: 1, diagnosis: 'N/A' }), { id: 'x', version: 1, diagnosis: null });
+  // Reads and deletes are passed through untouched.
+  const search = { query: 'None' }; assert.equal(prepareMedicalArgs('search_prescriptions', search), search);
+  const del = { id: 'x', version: 1, reason: 'None' }; assert.equal(prepareMedicalArgs('delete_prescription', del), del);
+});
+
+test('with prepareArgs, a "None" proposal goes straight to review as null and is saved without a retry', async () => {
+  const sent: any[] = [];
+  const tools = medicalTools(new DocumentClient('http://service/api/v1/', 'secret', (async (_u: unknown, init?: RequestInit) => { sent.push(JSON.parse(String(init?.body))); return Response.json({ id: 'x' }); }) as typeof fetch));
+  let calls = 0;
+  const model = { invoke: async (messages: BaseMessage[]) => { calls++; return messages.at(-1)!._getType() === 'human'
+    ? new AIMessage({ content: '', tool_calls: [{ id: 'c', name: 'create_prescription', args: { ...draft('None'), notes: 'Not mentioned' } }] }) : new AIMessage('saved'); } };
+  const graph = buildAgent({ model, tools, writes: writeTools, prompt: 'test', prepareArgs: prepareMedicalArgs }), config = { configurable: { thread_id: randomUUID() } };
+  await graph.invoke({ messages: [new HumanMessage('Save it')], steps: 0 }, config);
+  const pending = (await graph.getState(config)).tasks.flatMap(t => t.interrupts || []).map(i => i.value as { args: any });
+  assert.equal(pending.length, 1); assert.equal(pending[0].args.diagnosis, null); assert.equal(pending[0].args.notes, null);
+  const out = await graph.invoke(new Command({ resume: { approved: true } }), config);
+  assert.equal(calls, 2); assert.equal(out.toolErrors, 0); assert.equal(sent.length, 1);
+  assert.equal(sent[0].diagnosis, null); assert.equal(sent[0].notes, null);
 });
